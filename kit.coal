@@ -1,0 +1,140 @@
+// The things on the soft surface: cards, wells, keys that sink in, switches whose thumb glides. Shapes first, then `soft.show`,
+// and everything that is written on them comes afterwards with `labels`.
+<- letters { small, normal, big }
+<- looks { Pen, mixed, most_w, most_h, back, front, quiet, canary, hole, edge }
+<- motion { Motion }
+<- soft { Soft, Shape, base }
+<- ui { Ui }
+<- window { Window }
+
+// How a key looks
+plain_key = 0
+bright_key = 1
+full_key = 2
+no_key = 3
+
+Label = (x:u64, y:u64, w:u64, size:u64, color:u32, how:u64, t:note[72])
+at_left = 0
+in_middle = 1
+at_right = 2
+
+#Kit(window:Window[most_w, most_h], ui:Ui[most_w, most_h], soft:Soft[most_w, most_h], pen:Pen) {
+    +m = Motion[96]()
+    +ids:u64[96] = 0
+    +used:u64[96] = 0
+    +frame:u64 = 1
+    +waiting:Label[96] = 0
+    +many:u64 = 0
+    +moves_now = false
+
+    begin <- dt:f64 {
+        frame + 1 -> frame
+        0 -> many
+        dt -> m.pass -> moves_now
+    }
+    moving -> yes:bool { moves_now -> yes }
+    // What moves at this place. Something new starts at `start`, without swinging there.
+    spring <- (id:u64, start:f64, hard:f64, calm:f64) -> i:u64 {
+        +oldest = 0
+        *k : 96 {
+            ? ids[k] == id {
+                frame -> used[k]
+                k -> i
+                done
+            }
+            ? used[k] < used[oldest] { k -> oldest }
+        }
+        id -> ids[oldest]
+        frame -> used[oldest]
+        (oldest, start) -> m.jump
+        (oldest, hard, calm) -> m.kind
+        oldest -> i
+    }
+    // A number that swings to its goal
+    swing <- (id:u64, goal:f64, hard:f64, calm:f64) -> x:f64 {
+        +i = (id, goal, hard, calm) -> spring
+        (i, goal) -> m.pull
+        m[i] -> x
+    }
+
+    shape <- (x:u64, y:u64, w:u64, h:u64, r:f64, depth:f64, color:u32) -> s:Shape { (x -> f64, y -> f64, w -> f64, h -> f64, r, depth, color, 0, 100000) -> s }
+    card <- (x:u64, y:u64, w:u64, h:u64) { (x, y, w, h, 20, 7, base) -> shape -> soft.fixed }
+    well <- (x:u64, y:u64, w:u64, h:u64) { (x, y, w, h, 16, -5, hole) -> shape -> soft.fixed }
+    hollow <- (x:u64, y:u64, w:u64, h:u64, r:f64, depth:f64) { (x, y, w, h, r, -depth, hole) -> shape -> soft.fixed }
+
+    say <- (x:u64, y:u64, w:u64, size:u64, color:u32, how:u64, text) {
+        ? many == 96 { done }
+        +n = text.length < 72 ? text.length ! 72
+        (x, y, w, size, color, how, text[0..n]) -> waiting[many]
+        many + 1 -> many
+    }
+    labels <- {
+        *i : many {
+            +l = waiting[i]
+            ? l.how == at_left { (l.x, l.y, l.w, l.size, l.color, l.t) -> pen.write }
+            ! ? l.how == at_right { (l.x + l.w, l.y, l.w, l.size, l.color, l.t) -> pen.write_right }
+            ! { (l.x, l.w, l.y, l.size, l.color, (l.size, l.w, l.t) -> pen.short) -> window.middle }
+        }
+        0 -> many
+    }
+
+    // It stands out, sinks in while it is held, and springs back
+    key <- (x:u64, y:u64, w:u64, h:u64, name:text, looks_like:u64) -> hit:bool {
+        false -> hit
+        +held = false
+        +hot = false
+        ? looks_like != no_key {
+            (x, y, w, h, 4) -> ui.spot -> hit
+            (x, y) -> ui.is_hot -> hot
+            ((x, y) -> ui.is_held) and hot -> held
+        }
+        +p = (y * 65536 + x + 1, held ? 1.0 ! 0.0, 34.0, 0.5) -> swing
+        +lift = (y * 65536 + x + 1 | 1 << 40, hot ? 1.0 ! 0.0, 22.0, 0.8) -> swing
+        +full = looks_like == full_key
+        +depth = looks_like == no_key ? 1.6 ! 5.0 + lift * 1.6 - p * 9.5
+        (x, y, w, h, 14, depth, full ? canary ! depth < 0 ? hole ! base) -> shape -> soft.moves
+        +color:u32 = full ? 0x3A2C00 ! looks_like == bright_key ? canary ! looks_like == no_key ? 0x555963 ! front
+        +tall = normal -> window.height
+        (x, y + (h - tall) / 2 + (p > 0.4 ? 1 ! 0), w, normal, color, in_middle, name) -> say
+    }
+    // One of several, like "All|Mine". The first one is 0.
+    choice <- (x:u64, y:u64, w:u64, h:u64, names:text, picked:u64) -> now:u64 {
+        picked -> now
+        (x, y, w, h, (h -> f64) / 2, 4) -> hollow
+        +parts = 1
+        *c : names { ? c == '|' { parts + 1 -> parts } }
+        ? (x, y, w, h, 4) -> ui.spot {
+            +e = ui.event
+            e.what == 4 ? (picked + 1) % parts ! (e.x - x) * parts / w -> now
+            ? now >= parts { parts - 1 -> now }
+        }
+        +each = (w - 8) / parts
+        +at = (y * 65536 + x + 1 | 1 << 41, now -> f64, 20.0, 0.62) -> swing
+        +left = (x + 4 -> f64) + at * (each -> f64)
+        (left, y + 4 -> f64, each -> f64, h - 8 -> f64, (h - 8 -> f64) / 2, 4, 0x2D3036, 0, 100000) -> soft.moves
+        +from = 0
+        +tall = normal -> window.height
+        *i : parts {
+            +to = from
+            * to < names.length and names[to] != '|' { to + 1 -> to }
+            (x + 4 + i * each, y + (h - tall) / 2, each, normal, i == now ? front ! quiet, in_middle, names[from..to]) -> say
+            to + 1 -> from
+        }
+    }
+    // On or off: a knob that rolls to the other side
+    toggle <- (x:u64, y:u64, on:bool, can:bool) -> now:bool {
+        on -> now
+        +up_to = y * 65536 + x + 1
+        ? can { ? (x, y, 46, 24, 4) -> ui.spot { not on -> now } }
+        (x -> f64, y -> f64, 46, 24, 12, -3.5, hole, 0, 100000) -> soft.moves
+        +at = (up_to | 1 << 42, now ? 1.0 ! 0.0, 22.0, 0.55) -> swing
+        +much = at < 0 ? 0.0 ! at > 1 ? 1.0 ! at
+        ((x -> f64) + 4 + at * 22.0, (y -> f64) + 4, 16, 16, 8, can ? 3.0 ! 1.0, (can ? 0x5A5F6A ! 0x33363D, can ? canary ! 0x7A6A30, (much * 255.0) -> u64) -> mixed, 0, 100000) -> soft.moves
+    }
+    // A ring that fills: first the disc and its groove
+    disc <- (cx:u64, cy:u64, r:u64) {
+        (cx - r, cy - r, r * 2, r * 2, r -> f64, 8, base) -> shape -> soft.fixed
+        (cx - r + 9, cy - r + 9, r * 2 - 18, r * 2 - 18, (r - 9) -> f64, -3.5, hole) -> shape -> soft.fixed
+        (cx - r + 21, cy - r + 21, r * 2 - 42, r * 2 - 42, (r - 21) -> f64, 4, base) -> shape -> soft.fixed
+    }
+}

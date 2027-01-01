@@ -1,23 +1,34 @@
-// What is running: a table that is read again every second, and what can be done with the things in it
+// What is running: a table that is read again every second, a minute of memory for everything in it, and what can be done with it
 <- data { List }
 <- os { Folder }
-<- reading { Peek, Row, numbers, line_end, cut, program_name }
-<- text { lower, starts }
+<- reading { Peek, numbers, line_end, cut, program_name, value_of, word_of }
+<- text { lower, starts, find, contains }
 
 most = 4096
+minute = 60
 by_name = 0
 by_number = 1
 by_user = 2
 by_cpu = 3
 by_memory = 4
 by_disk = 5
+by_gpu = 6
+
+// What is shown: programs put together by their names, everything, only mine, or who started whom
+as_apps = 0
+as_all = 1
+as_mine = 2
+as_tree = 3
 
 // `start` is when it began: numbers are used again, so only both together say who it is.
-// cpu is in tenths of a percent of the whole computer, memory in KB, disk in bytes a second.
-Process = (id:u64, start:u64, user:u64, ticks:u64, cpu:u64, memory:u64, moved:u64, disk:u64, threads:u64, state:u8, readable:bool, kernel:bool, name:note[32])
-Facts = (state:u8, ticks:u64, threads:u64, start:u64, kernel:bool)
+// cpu and gpu are in tenths of a percent of the whole computer, memory in KB, disk in bytes a second.
+// `slot` is where its last minute is kept, and stays the same as long as it lives.
+Process = (id:u64, start:u64, parent:u64, user:u64, ticks:u64, cpu:u64, memory:u64, moved:u64, disk:u64, gpu:u64, threads:u64, nice:i64, slot:u64, state:u8, readable:bool, kernel:bool, name:note[32])
+Facts = (state:u8, parent:u64, ticks:u64, threads:u64, nice:i64, start:u64, kernel:bool)
 Key = (a:u64, b:u64, at:u64)
 User = (id:u64, name:note[32])
+// One row of the list. `many` is more than 1 for programs that were put together.
+Line = (at:u64, deep:u64, many:u64, cpu:u64, memory:u64, disk:u64, gpu:u64)
 
 // The name in /proc/N/stat stands in brackets, and can have brackets and spaces itself
 name_end <- text -> at:u64 {
@@ -38,13 +49,33 @@ facts_in <- text -> f:Facts {
         done
     }
     +r = text[at + 2..] -> numbers
-    (text[at + 2], r.n[11] + r.n[12], r.n[17], r.n[19], r.n[6] & 0x200000 != 0) -> f
+    // The nice value can be below zero, and `numbers` knows no minus
+    +from = at + 2
+    *i : 16 {
+        * from < text.length and text[from] != ' ' { from + 1 -> from }
+        from + 1 -> from
+    }
+    +nice = r.n[16] -> i64
+    ? from + 1 < text.length and text[from] == '-' {
+        0 -> nice
+        *b : text[from + 1..] {
+            ? b < '0' or b > '9' { leave }
+            nice * 10 - ((b - '0') -> i64) -> nice
+        }
+    }
+    (text[at + 2], r.n[1], r.n[11] + r.n[12], r.n[17], nice, r.n[19], r.n[6] & 0x200000 != 0) -> f
 }
 
 // The first eight letters as a number, so that names can be sorted like numbers
 letters_at <- (text, from:u64) -> n:u64 {
     0 -> n
     *i : from..from + 8 { n << 8 | (i < text.length ? (text[i] -> lower) ! 0) -> n }
+}
+hash <- text -> n:u64 {
+    0xCBF29CE484222325 -> n
+    +sum = 0xCBF29CE484222325
+    *b : text { (sum ^ b) * 0x100000001B3 -> sum }
+    sum -> n
 }
 holds <- (text, small:text) -> yes:bool {
     small.length == 0 -> yes
@@ -63,9 +94,11 @@ holds <- (text, small:text) -> yes:bool {
         }
     }
 }
+flip = 0xFFFFFFFFFFFFFFFF
 
 #Processes(linux, peek) {
     +folder = Folder(linux)
+    +files = Folder(linux)
     // Two tables: the one from a second ago and the one of now, both in the order of their numbers
     +table:Process[8192] = 0
     +now:u64 = 0
@@ -74,9 +107,36 @@ holds <- (text, small:text) -> yes:bool {
     +many_before:u64 = 0
     +all_threads:u64 = 0
     +order = List[most, Key]()
+    +lines = List[8192, Line]()
     +users = List[256, User]()
     +me:u64 = ((102, 0) -> linux.call) -> u64
     +line:note[1024] = ""
+
+    // The last minute of everybody, also of those who have ended in it. `beat` goes around.
+    +beat:u64 = 0
+    +beats:u64 = 0
+    +cpu_past:u16[245760] = 0
+    +memory_past:u32[245760] = 0
+    +slot_id:u64[most] = 0
+    +slot_start:u64[most] = 0
+    +slot_name:note[32][most] = ""
+    +slot_end:u64[most] = 0
+    +slot_next:u64 = 0
+    // Work the graphics chip did for it, in nanoseconds, and through which files it talks to it
+    +gpu_was:u64[most] = 0
+    +gpu_files:u32[32768] = 0
+    +gpu_many:u8[most] = 0
+    +decoding:u64 = 0
+    +encoding:u64 = 0
+    +video_was:u64[8192] = 0
+    +gpu_sum:u64 = 0
+
+    // For the tree, and for everything below somebody
+    +child:u64[most] = 0
+    +sister:u64[most] = 0
+    +above:u64[most] = 0
+    +marked:bool[most] = false
+    +worst:u64[5] = 0
 
     know_users <- {
         +file = "/etc/passwd" -> peek.read
@@ -90,11 +150,13 @@ holds <- (text, small:text) -> yes:bool {
             +b = a + 1
             * b < one.length and one[b] != ':' { b + 1 -> b }
             +id = 0
-            *i : b + 1..one.length {
-                ? one[i] < '0' or one[i] > '9' { leave }
-                id * 10 + one[i] - '0' -> id
+            ? b + 1 < one.length {
+                *i : b + 1..one.length {
+                    ? one[i] < '0' or one[i] > '9' { leave }
+                    id * 10 + one[i] - '0' -> id
+                }
+                ? users.room > 0 { (id, (one[0..a], 32) -> cut) -> users }
             }
-            ? users.room > 0 { (id, (one[0..a], 32) -> cut) -> users }
         }
     }
     user_name <- id:u64 -> t:text {
@@ -104,6 +166,74 @@ holds <- (text, small:text) -> yes:bool {
         line -> t
     }
 
+    // A place for somebody new. Those who ended are remembered for a minute, and longer when there is room.
+    new_slot <- (id:u64, start:u64, name:text) -> slot:u64 {
+        +k = slot_next
+        *i : most {
+            (slot_next + i) % most -> k
+            ? slot_id[k] == 0 or slot_end[k] != 0 and slot_end[k] + minute < beats { leave }
+        }
+        (k + 1) % most -> slot_next
+        // Starts again at the front while that is free, so less memory is touched
+        ? slot_next > 1024 { 0 -> slot_next }
+        id -> slot_id[k]
+        start -> slot_start[k]
+        name -> slot_name[k]
+        0 -> slot_end[k]
+        0 -> gpu_was[k]
+        0 -> gpu_many[k]
+        *i : minute {
+            0 -> cpu_past[k * minute + i]
+            0 -> memory_past[k * minute + i]
+        }
+        k -> slot
+    }
+
+    // Which files of a program lead to the graphics chip
+    find_gpu <- (id:u64, slot:u64) {
+        +n = 0
+        "/proc/\(id)/fd" -> files.open ! { done }
+        * files.next {
+            ? n == 8 { next }
+            ? ("/proc/\(id)/fd/\(files.name)" -> peek.leads, "/dev/dri/") -> starts {
+                (files.name -> numbers).n[0] -> u32 -> gpu_files[slot * 8 + n]
+                n + 1 -> n
+            }
+        }
+        n -> u8 -> gpu_many[slot]
+    }
+    gpu_work <- (id:u64, slot:u64, ms:u64) -> part:u64 {
+        0 -> part
+        +seen:u64[8] = 0
+        +all = 0
+        +pictures_in = 0
+        +pictures_out = 0
+        *i : gpu_many[slot] {
+            +info = "/proc/\(id)/fdinfo/\(gpu_files[slot * 8 + i])" -> peek.read
+            +client = (info, "drm-client-id:") -> value_of
+            ? client == 0 { next }
+            +twice = false
+            *k : i { ? seen[k] == client { true -> twice } }
+            client -> seen[i]
+            ? twice { next }
+            +d = ((info, "drm-engine-dec:") -> value_of) + ((info, "drm-engine-video:") -> value_of)
+            +e = (info, "drm-engine-enc:") -> value_of
+            all + d + e + ((info, "drm-engine-gfx:") -> value_of) + ((info, "drm-engine-compute:") -> value_of) + ((info, "drm-engine-render:") -> value_of) -> all
+            pictures_in + d -> pictures_in
+            pictures_out + e -> pictures_out
+        }
+        ? gpu_was[slot] > 0 and all > gpu_was[slot] and ms > 0 {
+            // Nanoseconds in milliseconds, in tenths of a percent
+            +p = (all - gpu_was[slot]) / ms / 1000
+            p > 1000 ? 1000 ! p -> part
+            ? pictures_in > video_was[slot * 2] { decoding + (pictures_in - video_was[slot * 2]) / ms / 1000 -> decoding }
+            ? pictures_out > video_was[slot * 2 + 1] { encoding + (pictures_out - video_was[slot * 2 + 1]) / ms / 1000 -> encoding }
+        }
+        all -> gpu_was[slot]
+        pictures_in -> video_was[slot * 2]
+        pictures_out -> video_was[slot * 2 + 1]
+    }
+
     // Reads everything again. `ticks` is how much time all cores had together since the last time, `ms` how long ago that was.
     look <- (ticks:u64, ms:u64) {
         now -> before
@@ -111,6 +241,11 @@ holds <- (text, small:text) -> yes:bool {
         most - now -> now
         0 -> many
         0 -> all_threads
+        0 -> decoding
+        0 -> encoding
+        0 -> gpu_sum
+        beats + 1 -> beats
+        beats % minute -> beat
         +old = 0
         "/proc" -> folder.open
         * folder.next {
@@ -126,19 +261,27 @@ holds <- (text, small:text) -> yes:bool {
             +p:Process = 0
             id -> p.id
             f.start -> p.start
+            f.parent -> p.parent
             f.ticks -> p.ticks
             f.threads -> p.threads
             f.state -> p.state
             f.kernel -> p.kernel
+            f.nice -> p.nice
             (stat -> name_in, 32) -> cut -> p.name
             all_threads + f.threads -> all_threads
 
-            * old < many_before and table[before + old].id < id { old + 1 -> old }
+            // Whoever is skipped here has ended
+            * old < many_before and table[before + old].id < id {
+                beats -> slot_end[table[before + old].slot]
+                old + 1 -> old
+            }
             +known = old < many_before and table[before + old].id == id and table[before + old].start == f.start
             +was:Process = 0
             ? known {
                 table[before + old] -> was
+                old + 1 -> old
                 was.user -> p.user
+                was.slot -> p.slot
                 ? ticks > 0 and p.ticks > was.ticks { (p.ticks - was.ticks) * 1000 / ticks -> p.cpu }
                 ? p.cpu > 1000 { 1000 -> p.cpu }
             } ! { "/proc/\(id)" -> peek.owner -> p.user }
@@ -150,6 +293,8 @@ holds <- (text, small:text) -> yes:bool {
                     ? (long, p.name) -> starts { (long, 32) -> cut -> p.name }
                 }
             }
+            ? not known { (id, f.start, p.name) -> new_slot -> p.slot }
+            p.name -> slot_name[p.slot]
             ? not p.kernel {
                 // What belongs to it alone, without what it shares with others
                 +m = ("/proc/\(id)/statm" -> peek.read) -> numbers
@@ -157,60 +302,234 @@ holds <- (text, small:text) -> yes:bool {
                 ? not known or was.readable {
                     +io = "/proc/\(id)/io" -> peek.read
                     io.length > 0 -> p.readable
-                    // rchar: 1 wchar: 1 syscr: 1 syscw: 1 read_bytes: 1 write_bytes: 1
-                    +n = io -> numbers
-                    n.n[9] + n.n[11] -> p.moved
+                    ((io, "read_bytes:") -> value_of) + ((io, "write_bytes:") -> value_of) -> p.moved
                     ? known and ms > 0 and p.moved > was.moved { (p.moved - was.moved) * 1000 / ms -> p.disk }
                 }
+                ? p.readable {
+                    // New files are only looked for now and then, never for everybody at once
+                    ? not known or (id + beats) % 8 == 0 { (id, p.slot) -> find_gpu }
+                    ? gpu_many[p.slot] > 0 { (id, p.slot, known ? ms ! 0) -> gpu_work -> p.gpu }
+                    gpu_sum + p.gpu -> gpu_sum
+                }
             }
+            p.cpu -> u16 -> cpu_past[p.slot * minute + beat]
+            (p.memory < 0xFFFFFFFF ? p.memory ! 0xFFFFFFFF) -> u32 -> memory_past[p.slot * minute + beat]
             p -> table[now + many]
             many + 1 -> many
         }
+        * old < many_before {
+            beats -> slot_end[table[before + old].slot]
+            old + 1 -> old
+        }
+        // The dead have a past, but it stands still
+        *k : most { ? slot_end[k] != 0 and slot_end[k] + minute >= beats {
+            0 -> cpu_past[k * minute + beat]
+            0 -> memory_past[k * minute + beat]
+        } }
     }
 
-    // Who is shown, and in which order. The numbers of `shown` stay the same until this is said again.
-    arrange <- (by:u64, down:bool, words:text, only_mine:bool) {
+    fits <- (p:Process, words:text) -> yes:bool { ((p.name, words) -> holds) or (("\(p.id)", words) -> starts) -> yes }
+    key_of <- (by:u64, name:text, id:u64, user:u64, l:Line, at:u64, down:bool) -> k:Key {
+        +a = by == by_name ? (name, 0) -> letters_at ! by == by_number ? id ! by == by_user ? user ! by == by_cpu ? l.cpu ! by == by_memory ? l.memory ! by == by_gpu ? l.gpu ! l.disk
+        // Those that are the same: the next letters, or whoever takes more memory
+        +b = by == by_name ? (name, 8) -> letters_at ! l.memory ^ flip
+        ? down {
+            a ^ flip -> a
+            ? by == by_name { b ^ flip -> b }
+        }
+        (a, b, at) -> k
+    }
+    line_for <- at:u64 -> l:Line {
+        +p = table[now + at]
+        (at, 0, 1, p.cpu, p.memory, p.disk, p.gpu) -> l
+    }
+
+    // Who is shown, how and in which order. Rows keep their numbers until this is said again.
+    // `opened` is the program whose parts are shown one by one.
+    arrange <- (by:u64, down:bool, words:text, as:u64, opened:text) {
         -> order.clear
+        -> lines.clear
+        ? as == as_apps {
+            (by, down, words, opened) -> arrange_apps
+            done
+        }
         *i : many {
             +p = table[now + i]
-            ? only_mine and p.user != me { next }
-            ? not ((p.name, words) -> holds) and not (("\(p.id)", words) -> starts) { next }
-            +a = by == by_name ? (p.name, 0) -> letters_at ! by == by_number ? p.id ! by == by_user ? p.user ! by == by_cpu ? p.cpu ! by == by_memory ? p.memory ! p.disk
-            // Those that are the same: the next letters, or whoever takes more memory
-            +b = by == by_name ? (p.name, 8) -> letters_at ! p.memory ^ 0xFFFFFFFFFFFFFFFF
-            ? down {
-                a ^ 0xFFFFFFFFFFFFFFFF -> a
-                ? by == by_name { b ^ 0xFFFFFFFFFFFFFFFF -> b }
-            }
-            (a, b, i) -> order
+            ? as == as_mine and p.user != me or as == as_tree and p.kernel { next }
+            ? not ((p, words) -> fits) { next }
+            (by, p.name, p.id, p.user, i -> line_for, i, down) -> key_of -> order
         }
         -> order.sort
+        ? as == as_tree and words.length == 0 { -> arrange_tree } ! { *k : order { k.at -> line_for -> lines } }
     }
-    count -> n:u64 { order.count -> n }
-    at <- i:u64 -> p:Process { table[now + order[i].at] -> p }
-    // At which place this one is shown
-    place <- (id:u64, start:u64) -> i:u64 {
-        *k : order.count {
-            +p = table[now + order[k].at]
-            ? p.id == id and p.start == start {
+    arrange_apps <- (by:u64, down:bool, words:text, opened:text) {
+        // First everybody with the same name next to each other
+        *i : many {
+            +p = table[now + i]
+            ? p.kernel or not ((p, words) -> fits) { next }
+            (p.name -> hash, p.memory ^ flip, i) -> order
+        }
+        -> order.sort
+        +from = 0
+        * from < order.count {
+            +sum = order[from].at -> line_for
+            +to = from + 1
+            * to < order.count and order[to].a == order[from].a {
+                +l = order[to].at -> line_for
+                sum.cpu + l.cpu -> sum.cpu
+                sum.memory + l.memory -> sum.memory
+                sum.disk + l.disk -> sum.disk
+                sum.gpu + l.gpu -> sum.gpu
+                to + 1 -> to
+            }
+            to - from -> sum.many
+            sum -> lines
+            to -> from
+        }
+        -> order.clear
+        *i : lines.count {
+            +p = table[now + lines[i].at]
+            (by, p.name, p.id, p.user, lines[i], i, down) -> key_of -> order
+        }
+        -> order.sort
+        // The rows go behind the sums they are made of, and then to the front
+        +sums = lines.count
+        *k : order {
+            +l = lines[k.at]
+            ? lines.room > 0 { l -> lines }
+            ? l.many > 1 and table[now + l.at].name == opened {
+                *i : many {
+                    ? table[now + i].name == opened and not table[now + i].kernel and ((table[now + i], words) -> fits) {
+                        +one = i -> line_for
+                        1 -> one.deep
+                        ? lines.room > 0 { one -> lines }
+                    }
+                }
+            }
+        }
+        +all = lines.count - sums
+        *i : all { lines[sums + i] -> lines[i] }
+        *i : sums { +gone = lines.pop }
+    }
+    index_of <- id:u64 -> i:u64 {
+        // The table is sorted by numbers
+        +low = 0
+        +high = many
+        * low < high {
+            +mid = (low + high) / 2
+            ? table[now + mid].id < id { mid + 1 -> low } ! { mid -> high }
+        }
+        ? low == many or table[now + low].id != id { fail "it is not there" }
+        low -> i
+    }
+    arrange_tree <- {
+        // Numbers in these start at 1, 0 is nobody
+        *i : many {
+            0 -> child[i]
+            0 -> sister[i]
+            0 -> above[i]
+        }
+        +first = 0
+        // From the last to the first, so that everybody is put in front of the others
+        *n : order.count {
+            +i = order[order.count - 1 - n].at
+            +up = (table[now + i].parent -> index_of) + 1 ! 0
+            ? up > 0 and not table[now + up - 1].kernel {
+                up -> above[i]
+                child[up - 1] -> sister[i]
+                i + 1 -> child[up - 1]
+            } ! {
+                first -> sister[i]
+                i + 1 -> first
+            }
+        }
+        +here = first
+        +deep = 0
+        * here != 0 {
+            +l = here - 1 -> line_for
+            deep -> l.deep
+            ? lines.room > 0 { l -> lines }
+            ? child[here - 1] != 0 {
+                child[here - 1] -> here
+                deep + 1 -> deep
+                next
+            }
+            * here != 0 and sister[here - 1] == 0 {
+                above[here - 1] -> here
+                deep > 0 ? deep - 1 ! 0 -> deep
+            }
+            ? here != 0 { sister[here - 1] -> here }
+        }
+    }
+
+    count -> n:u64 { lines.count -> n }
+    row <- i:u64 -> l:Line { lines[i] -> l }
+    at <- i:u64 -> p:Process { table[now + lines[i].at] -> p }
+    // Everybody, in the order of their numbers
+    nth <- i:u64 -> p:Process { table[now + i] -> p }
+    // At which row this one is shown. `whole` is for the sum of all with this name.
+    place <- (id:u64, start:u64, whole:bool, name:text) -> i:u64 {
+        *k : lines.count {
+            +p = table[now + lines[k].at]
+            ? whole and lines[k].many > 1 and p.name == name or not whole and lines[k].many == 1 and p.id == id and p.start == start {
                 k -> i
                 done
             }
         }
         fail "it is not shown"
     }
+    by_id <- id:u64 -> p:Process { table[now + (id -> index_of)] -> p }
     // Whether it is still there, shown or not
     lives <- (id:u64, start:u64) -> yes:bool {
         false -> yes
-        *i : many {
-            ? table[now + i].id == id and table[now + i].start == start {
-                true -> yes
-                done
-            }
-        }
+        +i = id -> index_of ! { done }
+        table[now + i].start == start -> yes
+    }
+    named <- name:text -> n:u64 {
+        0 -> n
+        +sum = 0
+        *i : many { ? table[now + i].name == name { sum + 1 -> sum } }
+        sum -> n
     }
     running -> n:u64 { many -> n }
     threads -> n:u64 { all_threads -> n }
+    myself -> n:u64 { me -> n }
+    decoded -> n:u64 { (decoding < 1000 ? decoding ! 1000) -> n }
+    encoded -> n:u64 { (encoding < 1000 ? encoding ! 1000) -> n }
+    gpu_all -> n:u64 { (gpu_sum < 1000 ? gpu_sum ! 1000) -> n }
+
+    // How busy this slot was, and how much memory it had, so many seconds ago
+    cpu_ago <- (slot:u64, ago:u64) -> x:u64 { cpu_past[slot * minute + (beat + minute - ago) % minute] -> x }
+    memory_ago <- (slot:u64, ago:u64) -> x:u64 { memory_past[slot * minute + (beat + minute - ago) % minute] -> x }
+    slot_called <- slot:u64 -> t:text { slot_name[slot] -> t }
+    // Who it was: looks for the busiest ones at a moment, then `blame` answers their slots from 0 to 4. `how` is by_cpu or by_memory.
+    accuse <- (ago:u64, how:u64) {
+        +best:u64[5] = 0
+        *i : 5 { most -> worst[i] }
+        *k : most {
+            ? slot_id[k] == 0 { next }
+            +x = how == by_memory ? (k, ago) -> memory_ago ! ((k, ago) -> cpu_ago)
+            ? x <= best[4] { next }
+            +i = 4
+            * i > 0 and best[i - 1] < x {
+                best[i - 1] -> best[i]
+                worst[i - 1] -> worst[i]
+                i - 1 -> i
+            }
+            x -> best[i]
+            k -> worst[i]
+        }
+    }
+    blame <- i:u64 -> slot:u64 { worst[i] -> slot }
+    // Whether it took more and more memory for the whole minute
+    grows <- slot:u64 -> yes:bool {
+        +a = (slot, 59) -> memory_ago
+        +b = (slot, 44) -> memory_ago
+        +c = (slot, 29) -> memory_ago
+        +d = (slot, 14) -> memory_ago
+        +e = (slot, 0) -> memory_ago
+        a > 0 and a < b and b < c and c < d and d < e and e > a + 51200 -> yes
+    }
 
     // How it was started
     command <- id:u64 -> t:text {
@@ -227,18 +546,104 @@ holds <- (text, small:text) -> yes:bool {
         // The number may belong to somebody else by now
         +f = ("/proc/\(id)/stat" -> peek.read) -> facts_in
         ? f.start != start { fail "it has already ended" }
-        +r = (62, id, what) -> linux.call
-        ? r == -1 { fail "it belongs to somebody else, so you may not do that" }
+        ? id <= 1 { fail "without this one, nothing works any more" }
+        ((62, id, what) -> linux.call) -> allowed
+    }
+    allowed <- r:i64 {
+        ? r == -1 or r == -13 { fail "you may not do that" }
         ? r == -3 { fail "it has already ended" }
         ? r < 0 { fail "Linux does not allow that" }
+    }
+    // The same for all with this name. Answers how many it reached.
+    signal_all <- (name:text, what:u64) -> n:u64 {
+        +sum = 0
+        *i : many {
+            +p = table[now + i]
+            ? p.name == name and not p.kernel {
+                +good = true
+                (p.id, p.start, what) -> signal ! { false -> good }
+                ? good { sum + 1 -> sum }
+            }
+        }
+        ? sum == 0 { fail "you may not do that" }
+        sum -> n
+    }
+    // And for one with everything it started
+    signal_family <- (id:u64, start:u64, what:u64) -> n:u64 {
+        ? not ((id, start) -> lives) { fail "it has already ended" }
+        *i : many { table[now + i].id == id -> marked[i] }
+        +more = true
+        * more {
+            false -> more
+            *i : many {
+                ? marked[i] { next }
+                +up = table[now + i].parent -> index_of ! { next }
+                ? marked[up] {
+                    true -> marked[i]
+                    true -> more
+                }
+            }
+        }
+        +sum = 0
+        *i : many {
+            ? not marked[i] { next }
+            +good = true
+            (table[now + i].id, table[now + i].start, what) -> signal ! { false -> good }
+            ? good { sum + 1 -> sum }
+        }
+        ? sum == 0 { fail "you may not do that" }
+        sum -> n
+    }
+    // How nice it is to the others, from -20 to 19. Linux keeps that for every thread.
+    make_nice <- (id:u64, start:u64, nice:i64) {
+        ? not ((id, start) -> lives) { fail "it has already ended" }
+        "/proc/\(id)/task" -> files.open ! { fail "it has already ended" }
+        +worst_is:i64 = 0
+        * files.next {
+            +r = (141, 0, (files.name -> numbers).n[0], nice) -> linux.call
+            ? r < 0 and r != -3 { r -> worst_is }
+        }
+        worst_is -> allowed
+    }
+    // On which cores it may run, one bit for each
+    cores_of <- id:u64 -> mask:u64 {
+        +bits:u64[16] = 0
+        +r = (204, id, 128, bits) -> linux.call
+        r < 0 ? 0 ! bits[0] -> mask
+    }
+    put_on <- (id:u64, start:u64, mask:u64) {
+        ? not ((id, start) -> lives) { fail "it has already ended" }
+        ? mask == 0 { fail "it needs one core at least" }
+        +bits:u64[1] = 0
+        mask -> bits[0]
+        "/proc/\(id)/task" -> files.open ! { fail "it has already ended" }
+        +worst_is:i64 = 0
+        * files.next {
+            +r = (203, (files.name -> numbers).n[0], 8, bits) -> linux.call
+            ? r < 0 and r != -3 { r -> worst_is }
+        }
+        worst_is -> allowed
+    }
+    // Everything that is shown as a table for other programs, one piece after the other: 0 is the head, then the rows
+    as_csv <- i:u64 -> t:text {
+        ? i == 0 { "name,pid,parent,user,cpu_percent,memory_kb,disk_bytes_per_second,gpu_percent,threads,nice\n" -> line } ! {
+            +p = table[now + i - 1]
+            +who:note[32] = p.user -> user_name
+            +name:note[32] = p.name
+            // A name in quotes must not end them
+            "\"" -> line
+            *k : name.length { ? name[k] != '"' { "\(line)\(name[k..k + 1])" -> line } }
+            "\(line)\",\(p.id),\(p.parent),\(who),\(p.cpu / 10).\(p.cpu % 10),\(p.memory),\(p.disk),\(p.gpu / 10).\(p.gpu % 10),\(p.threads),\(p.nice)\n" -> line
+        }
+        line -> t
     }
 }
 
 test "a name with brackets and spaces" {
-    +t = "42 (a) b (c)) S 1 2 3 4 5 2097152 7 8 9 10 11 12 13 14 15 16 17 18 99 20 21"
+    +t = "42 (a) b (c)) S 1 2 3 4 5 2097152 7 8 9 10 11 12 13 14 15 -5 17 18 99 20 21"
     must (t -> name_in) == "a) b (c)"
     +f = t -> facts_in
-    must f.state == 'S' and f.ticks == 23 and f.threads == 17 and f.start == 99 and f.kernel
+    must f.state == 'S' and f.parent == 1 and f.ticks == 23 and f.threads == 17 and f.start == 99 and f.kernel and f.nice == -5
     must ("" -> facts_in).start == 0
 }
 
@@ -255,14 +660,43 @@ test "this test is running" {
     (0, 0) -> all.look
     (100, 100) -> all.look
     +me = ((39, 0) -> linux.call) -> u64
-    (by_number, false, "\(me)", true) -> all.arrange
+    (by_number, false, "\(me)", as_mine, "") -> all.arrange
     must all.count > 0 and all[0].id == me
-    (by_memory, true, "", false) -> all.arrange
+    +slot = all[0].slot
+    must ((slot, 0) -> all.memory_ago) == all[0].memory and ((slot, 5) -> all.memory_ago) == 0
+    (by_memory, true, "", as_all, "") -> all.arrange
     must all.count == all.running and all[0].memory >= all[1].memory
-    (by_name, false, "", false) -> all.arrange
+    (by_name, false, "", as_all, "") -> all.arrange
     must ((all[0].name, 0) -> letters_at) <= ((all[1].name, 0) -> letters_at)
     // A wrong start is somebody else, and is left alone
     +safe = false
     (me, 1, 9) -> all.signal ! { true -> safe }
     must safe
+}
+
+test "apps and the tree have everybody once" {
+    +peek = Peek(linux)
+    +all = Processes(linux, peek)
+    (0, 0) -> all.look
+    +real = 0
+    *i : all.running { ? not (i -> all.nth).kernel { real + 1 -> real } }
+    (by_memory, true, "", as_apps, "") -> all.arrange
+    +sum = 0
+    *i : all.count { sum + (i -> all.row).many -> sum }
+    must sum == real
+    must (0 -> all.row).memory >= (1 -> all.row).memory
+    (by_cpu, true, "", as_tree, "") -> all.arrange
+    must all.count == real and (0 -> all.row).deep == 0
+    // Everybody stands below somebody who is one step less deep
+    *i : 1..all.count { must (i -> all.row).deep <= (i - 1 -> all.row).deep + 1 }
+}
+
+test "who it was" {
+    +peek = Peek(linux)
+    +all = Processes(linux, peek)
+    (0, 0) -> all.look
+    (0, by_memory) -> all.accuse
+    +a = 0 -> all.blame
+    +b = 1 -> all.blame
+    must ((a, 0) -> all.memory_ago) >= ((b, 0) -> all.memory_ago) and (a -> all.slot_called).length > 0
 }

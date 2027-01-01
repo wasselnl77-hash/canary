@@ -1,0 +1,140 @@
+// The program somebody has picked, on whatever page, and what is done with it
+<- letters { small, normal, big }
+<- kit { Kit, plain_key, full_key, no_key }
+<- looks { Pen, most_w, most_h, front, quiet, canary, foot_h }
+<- num { max }
+<- processes { Processes, Process }
+<- ui { Ui }
+<- window { Window }
+
+nothing_to_do = 0
+ask_to_end = 15
+force_to_end = 9
+pause_it = 19
+go_on = 18
+// This one and everything it started
+end_family = 100
+
+#Hand(window:Window[most_w, most_h], ui:Ui[most_w, most_h], pen:Pen, kit:Kit, all:Processes) {
+    +id:u64 = 0
+    +start:u64 = 0
+    +name_is:note[32] = ""
+    +is_whole = false
+    +command_is:note[1024] = ""
+    +asked:u64 = 0
+    +asked_whole = false
+    +news_is:note[200] = ""
+    +news_until:u64 = 0
+    +wants_details = false
+    +dusty = true
+
+    take <- (p:Process, as_whole:bool) {
+        p.id -> id
+        p.start -> start
+        p.name -> name_is
+        as_whole -> is_whole
+        p.id -> all.command -> command_is
+    }
+    let_go <- {
+        0 -> id
+        false -> is_whole
+    }
+    holds -> yes:bool { id != 0 -> yes }
+    number -> n:u64 { id -> n }
+    began -> n:u64 { start -> n }
+    whole -> yes:bool { is_whole -> yes }
+    name -> t:text { name_is -> t }
+    command -> t:text { command_is -> t }
+    now -> p:Process { id -> all.by_id -> p }
+    with_dust <- yes:bool { yes -> dusty }
+
+    tell <- text {
+        +n = text.length < 200 ? text.length ! 200
+        text[0..n] -> news_is
+        window.ms + 5000 -> news_until
+    }
+    // After everything was read again: whoever has ended is let go
+    look <- {
+        ? id == 0 { done }
+        ? is_whole {
+            +many = name_is -> all.named
+            ? many == 0 {
+                "\(name_is) has ended" -> tell
+                -> let_go
+            }
+            done
+        }
+        ? not ((id, start) -> all.lives) {
+            "\(name_is) has ended" -> tell
+            -> let_go
+        }
+    }
+    act <- what:u64 {
+        ? id == 0 or what == nothing_to_do { done }
+        +good = true
+        +many = 1
+        ? what == end_family {
+            (id, start, ask_to_end) -> all.signal_family -> many ! why {
+                "\(name_is): \(why)" -> tell
+                done
+            }
+            "Asked \(name_is) to end, with everything it started: \(many) in all" -> tell
+            id -> asked
+            done
+        }
+        ? is_whole {
+            (name_is, what) -> all.signal_all -> many ! why {
+                "\(name_is): \(why)" -> tell
+                done
+            }
+        } ! {
+            (id, start, what) -> all.signal ! why {
+                "\(name_is): \(why)" -> tell
+                done
+            }
+        }
+        +who:note[60] = many > 1 ? "all \(many) of \(name_is)" ! name_is
+        ? what == ask_to_end {
+            "Asked \(who) to end" -> tell
+            id -> asked
+            is_whole -> asked_whole
+        }
+        ! ? what == force_to_end { "Forced \(who) to end" -> tell }
+        ! ? what == pause_it { "Paused \(who)" -> tell }
+        ! { "\(who) goes on" -> tell }
+    }
+    was_asked -> yes:bool { id != 0 and asked == id and asked_whole == is_whole -> yes }
+    opens_details -> yes:bool {
+        wants_details -> yes
+        false -> wants_details
+    }
+    nobody -> p:Process {
+        +none:Process = 0
+        none -> p
+    }
+    // The line below: the keys first, which answer what somebody wants to be done
+    foot -> what:u64 {
+        nothing_to_do -> what
+        +wide = window.wide_now
+        +y = window.high_now - foot_h + 6
+        ? (wide - 24 - 150, y, 150, 42, was_asked ? "Force to end" ! "End task", id == 0 ? no_key ! full_key) -> kit.key { (was_asked ? force_to_end ! ask_to_end) -> what }
+        ? (wide - 24 - 150 - 130, y, 112, 42, "Details", id == 0 ? no_key ! plain_key) -> kit.key { true -> wants_details }
+    }
+    // And what is written there
+    foot_text <- {
+        +y = window.high_now - foot_h + 6
+        +room = window.wide_now - 360
+        ? has_news {
+            (28, y + 10, room, normal, canary, news_is) -> pen.write
+            // How long it stays
+            +left = (news_until - window.ms) * 160 / 5000
+            ? left > 3 { (28, y + 36, left, 3, 1, canary) -> window.round }
+        }
+        ! ? id != 0 {
+            (28, y + 2, room, normal, front, is_whole ? "\(name_is), \(name_is -> all.named) together" ! name_is) -> pen.write
+            (28, y + 25, room, small, quiet, command_is.length > 0 ? command_is ! "a part of Linux itself") -> pen.write
+        } ! { (28, y + 10, room, normal, quiet, "Pick a program to see more about it or to end it") -> pen.write }
+    }
+    news -> t:text { news_is -> t }
+    has_news -> yes:bool { window.ms < news_until -> yes }
+}

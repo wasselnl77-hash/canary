@@ -1,0 +1,337 @@
+// The pages that are lists: services with their last words, connections, and what starts by itself
+<- hand { Hand }
+<- kit { Kit, plain_key, bright_key, full_key, no_key, at_left, in_middle, at_right }
+<- letters { small, normal, big }
+<- looks { Say, Pen, mixed, warmth, most_w, most_h, edge, front, quiet, canary, danger, hole, lit, bar_h, row_h, slide_w }
+<- network { Network, Talk, states, by_program, by_here, by_there, by_talk_state }
+<- num { min, max }
+<- processes { Processes }
+<- reading { line_end }
+<- roll { Roll }
+<- services { Services, Service, by_service, by_state, by_service_cpu, by_service_memory }
+<- soft { Soft, Shape, base }
+<- startup { Startup, Entry }
+<- text { find }
+<- ui { Ui }
+<- window { Window, key, esc_key }
+
+picked_is = 0x2F333B
+side_w = 372
+
+#ServicesPage(window:Window[most_w, most_h], ui:Ui[most_w, most_h], pen:Pen, say:Say, kit:Kit, soft:Soft[most_w, most_h], services:Services, hand:Hand) {
+    +roll = Roll(window, ui)
+    +only:u64 = 1
+    +by:u64 = by_service_memory
+    +down = true
+    +words_are:note[64] = ""
+    +unit:note[120] = ""
+    +is_mine = false
+    +lively = false
+
+    fresh <- { (by, down, words_are, only) -> services.arrange }
+    search <- text { ? text != words_are {
+        text -> words_are
+        -> roll.to_top
+        -> fresh
+    } }
+    moving -> yes:bool { lively -> yes }
+    column <- (x:u64, y:u64, w:u64, name:text, sorts:u64, side:bool) {
+        ? (x, y, w, 30, 4) -> ui.spot {
+            ? by == sorts { not down -> down } ! {
+                sorts -> by
+                sorts >= by_service_cpu -> down
+            }
+            -> fresh
+        }
+        +color:u32 = by == sorts or ((x, y) -> ui.is_hot) ? front ! quiet
+        (x, y + 8, w, small, color, side ? at_right ! at_left, name) -> kit.say
+    }
+    draw <- dt:f64 {
+        +wide = window.wide_now
+        +high = window.high_now
+        +top = bar_h + 12
+        +h = high - top - 24
+        +w = wide - 48 - side_w - 20
+        (24, top, w, h) -> kit.card
+        +list_y = top + 92
+        +list_h = h - 106
+        (34, list_y, w - 20, list_h) -> kit.well
+        +was = only
+        (38, top + 12, (w - 40, 330) -> min, 34, "All|Running|Failed", only) -> kit.choice -> only
+        ? was != only {
+            -> roll.to_top
+            -> fresh
+        }
+        +right = 24 + w - 14 - slide_w
+        (46, list_y - 34, right - 46 - 290, "Service", by_service, false) -> column
+        (right - 280, list_y - 34, 84, "State", by_state, false) -> column
+        (right - 190, list_y - 34, 80, "CPU", by_service_cpu, true) -> column
+        (right - 104, list_y - 34, 94, "Memory", by_service_memory, true) -> column
+        +many = services.count
+        (34, list_y, w - 20, list_h, many, dt) -> roll.begin
+        +here = (unit, is_mine) -> services.place ! many
+        +to = here -> roll.steer
+        +hit = roll.pressed_row
+        ? hit < many { hit -> to }
+        ? to < many {
+            +s = services[to]
+            s.unit -> unit
+            s.mine -> is_mine
+            (unit, is_mine) -> services.listen ! { }
+        }
+        ? to < many { to -> here }
+        +at = here < many ? (0x8000000001001, here -> f64, 18.0, 0.7) -> kit.swing ! 0.0
+        ? here < many { (40, (at -> roll.y_for) + 1, right - 42 -> f64, row_h - 3 -> f64, 9, 3, picked_is, list_y -> f64, list_y + list_h -> f64) -> soft.moves }
+
+        // The side: what it is, what can be done, and what it said
+        +x = wide - 24 - side_w
+        (x, top, side_w, h) -> kit.card
+        +s:Service = 0
+        +there = here < many
+        ? there { services[here] -> s }
+        +key_w = (side_w - 32 - 20) / 3
+        +runs = s.state == "active"
+        +busy = services.busy
+        ? (x + 16, top + 196, key_w, 38, runs ? "Stop" ! "Start", not there or busy ? no_key ! bright_key) -> kit.key { (runs ? "stop" ! "start", unit, is_mine) -> do_it }
+        ? (x + 16 + key_w + 10, top + 196, key_w, 38, "Restart", not there or busy or not runs ? no_key ! plain_key) -> kit.key { ("restart", unit, is_mine) -> do_it }
+        +starts_itself = there and ("UnitFileState=" -> services.fact) == "enabled"
+        +can_switch = there and (starts_itself or ("UnitFileState=" -> services.fact) == "disabled")
+        ? (x + 16 + key_w * 2 + 20, top + 196, key_w, 38, starts_itself ? "Disable" ! "Enable", can_switch and not busy ? plain_key ! no_key) -> kit.key { (starts_itself ? "disable" ! "enable", unit, is_mine) -> do_it }
+        (x + 16, top + 250, side_w - 32, h - 266) -> kit.well
+        -> soft.show
+
+        -> roll.paint_light
+        *i : many {
+            +row = i -> f64
+            ? not (row -> roll.sees) { next }
+            +one = services[i]
+            +y = row -> roll.y_for -> u64
+            +failed = one.state == "failed"
+            +alive = one.detail == "running"
+            (54, (y + 14) -> f64, 3.5, failed ? danger ! alive ? canary ! 0x555963) -> window.circle
+            (68, y + 5, right - 290 - 74, normal, one.state == "active" ? front ! quiet, one.name) -> pen.write
+            (right - 280, y + 7, 84, small, failed ? danger ! quiet, one.detail) -> pen.write
+            ? one.folder.length > 0 {
+                +heat = one.cpu -> warmth
+                ? heat > 24 { (right - 180, y + 3, 76, row_h - 7, 8, (hole, canary, heat) -> mixed) -> window.round }
+                (right - 110, y + 7, small, heat > 120 ? 0x2A2000 ! one.cpu == 0 ? quiet ! front, one.cpu -> say.percent) -> window.right
+                (right - 10, y + 7, small, front, (one.memory * 1024) -> say.bytes) -> window.right
+            }
+        }
+        ? many == 0 {
+            +why:note[70] = services.is_missing ? "systemd does not answer here" ! not services.is_known ? "Asking systemd" ! only == 2 ? "Nothing has failed" ! "Nothing here is called like that"
+            (34, w - 20, list_y + 40, normal, quiet, why) -> window.middle
+        }
+        -> roll.finish
+        (24, top, w, list_y - top) -> soft.wipe
+        (24, list_y + list_h, w, high - list_y - list_h) -> soft.wipe
+        (24 + w - 20, top + 20, small, quiet, services.failed > 0 ? "\(services.failed) failed" ! "\(many) shown") -> window.right
+
+        +in_x = x + 20
+        +in_w = side_w - 40
+        ? there {
+            (in_x, top + 16, in_w, normal, front, s.name) -> pen.write
+            (in_x, top + 42, in_w, small, quiet, s.about) -> pen.write
+            (in_x, top + 74, 110, "State", s.state == "active" ? s.detail ! s.state) -> pen.fact
+            (in_x + in_w / 2, top + 74, 150, "Belongs to", s.mine ? "you" ! "the system") -> pen.fact
+            +id:note[20] = "MainPID=" -> services.fact
+            (in_x, top + 120, 110, "PID", id.length == 0 or id == "0" ? "–" ! id) -> pen.fact
+            +since:note[60] = "ActiveEnterTimestamp=" -> services.fact
+            (in_x + in_w / 2, top + 120, in_w / 2, "Since", since.length > 20 ? since[4..20] ! "–") -> pen.fact
+            (x + 28, top + 262, side_w - 56, h - 290) -> log
+        } ! { (x + 16, side_w - 32, top + 90, normal, quiet, "Pick a service") -> window.middle }
+        ? services.news.length > 0 { (x + 20, top + 172, in_w, small, canary, services.news) -> pen.write }
+        -> kit.labels
+        roll.moving or kit.moving -> lively
+    }
+    do_it <- (what:text, which:text, mine:bool) { (what, which, mine) -> services.act ! { } }
+    // The last lines that fit
+    log <- (x:u64, y:u64, w:u64, h:u64) {
+        +all_of_it = services.log
+        +lines = h / 18
+        +from = all_of_it.length
+        ? from > 0 and all_of_it[from - 1] == '\n' { from - 1 -> from }
+        +end_is = from
+        +n = 0
+        * from > 0 {
+            ? all_of_it[from - 1] == '\n' {
+                n + 1 -> n
+                ? n == lines { leave }
+            }
+            from - 1 -> from
+        }
+        ? end_is == 0 {
+            (x, y, w, small, quiet, "It said nothing, or you may not read it") -> pen.write
+            done
+        }
+        +i = 0
+        * from < end_is {
+            +to = (all_of_it[0..end_is], from) -> line_end
+            +one = all_of_it[from..to]
+            // The date and the name of the computer are the same everywhere
+            +cut_at = 0
+            +gaps = 0
+            *k : one.length {
+                ? one[k] == ' ' and (k == 0 or one[k - 1] != ' ') { gaps + 1 -> gaps }
+                ? gaps == 4 {
+                    k + 1 -> cut_at
+                    leave
+                }
+            }
+            ? one.length > 15 and cut_at > 0 {
+                // Its own name in front of every line says nothing new
+                +words:text = one[cut_at..]
+                +from_here = (words, "]: ") -> find ! words.length
+                ? from_here < 50 { words[from_here + 3..] -> words }
+                (x, y + i * 18, small, quiet, one[7..15]) -> window.write
+                (x + 64, y + i * 18, w - 64, small, front, words) -> pen.write
+            } ! { (x, y + i * 18, w, small, front, one) -> pen.write }
+            i + 1 -> i
+            to + 1 -> from
+        }
+    }
+}
+
+#TalksPage(window:Window[most_w, most_h], ui:Ui[most_w, most_h], pen:Pen, kit:Kit, soft:Soft[most_w, most_h], network:Network) {
+    +roll = Roll(window, ui)
+    +only:u64 = 1
+    +by:u64 = by_program
+    +down = false
+    +words_are:note[64] = ""
+    +picked:u64 = 9999
+    +lively = false
+    +wants:u64 = 0
+    fresh <- {
+        -> network.look
+        -> sort
+    }
+    sort <- { (by, down, words_are, only) -> network.arrange }
+    search <- text { ? text != words_are {
+        text -> words_are
+        -> roll.to_top
+        -> sort
+    } }
+    moving -> yes:bool { lively -> yes }
+    // The number of a program somebody wants to see, 0 for none
+    wanted -> id:u64 {
+        wants -> id
+        0 -> wants
+    }
+    column <- (x:u64, y:u64, w:u64, name:text, sorts:u64) {
+        ? (x, y, w, 30, 4) -> ui.spot {
+            ? by == sorts { not down -> down } ! {
+                sorts -> by
+                false -> down
+            }
+            -> sort
+        }
+        (x, y + 8, w, small, by == sorts or ((x, y) -> ui.is_hot) ? front ! quiet, at_left, name) -> kit.say
+    }
+    draw <- dt:f64 {
+        +wide = window.wide_now
+        +high = window.high_now
+        +top = bar_h + 12
+        +h = high - top - 24
+        +w = wide - 48
+        (24, top, w, h) -> kit.card
+        +list_y = top + 92
+        +list_h = h - 106
+        (34, list_y, w - 20, list_h) -> kit.well
+        +was = only
+        (38, top + 12, 360, 34, "All|Connected|Listening", only) -> kit.choice -> only
+        ? was != only {
+            -> roll.to_top
+            -> sort
+        }
+        +many = network.count
+        +right = 24 + w - 14 - slide_w
+        +each = (right - 46) / 20
+        +c1 = 46 + each * 5
+        +c2 = c1 + each * 2
+        +c3 = c2 + each * 5
+        +c4 = c3 + each * 5
+        (46, list_y - 34, each * 5 - 10, "Program", by_program) -> column
+        (c2, list_y - 34, each * 5 - 10, "Here", by_here) -> column
+        (c3, list_y - 34, each * 5 - 10, "There", by_there) -> column
+        (c4, list_y - 34, right - c4, "State", by_talk_state) -> column
+        (34, list_y, w - 20, list_h, many, dt) -> roll.begin
+        +to = picked -> roll.steer
+        +hit = roll.pressed_row
+        ? hit < many { hit -> to }
+        ? to < many { to -> picked }
+        +can = picked < many and (picked -> network.at).id > 0
+        ? (24 + w - 14 - 140, top + 12, 140, 34, "Show program", can ? bright_key ! no_key) -> kit.key { (picked -> network.at).id -> wants }
+        ? picked < many {
+            +at = (0x8000000002001, picked -> f64, 18.0, 0.7) -> kit.swing
+            (40, (at -> roll.y_for) + 1, right - 42 -> f64, row_h - 3 -> f64, 9, 3, picked_is, list_y -> f64, list_y + list_h -> f64) -> soft.moves
+        }
+        -> soft.show
+        -> roll.paint_light
+        *i : many {
+            +row = i -> f64
+            ? not (row -> roll.sees) { next }
+            +t = network[i]
+            +y = row -> roll.y_for -> u64
+            (46, y + 5, each * 5 - 20, normal, t.id > 0 ? front ! quiet, t.id > 0 ? t.name ! "somebody else's") -> pen.write
+            (c1, y + 7, each * 2, small, quiet, t.kind == 0 ? "TCP" ! "UDP") -> pen.write
+            (c2, y + 7, each * 5 - 12, small, front, t.here) -> pen.write
+            (c3, y + 7, each * 5 - 12, small, t.state == 1 ? canary ! quiet, t.state == 10 ? "–" ! t.there) -> pen.write
+            (c4, y + 7, right - c4, small, quiet, states[t.state]) -> pen.write
+        }
+        ? many == 0 { (34, w - 20, list_y + 40, normal, quiet, "Nobody talks to anybody") -> window.middle }
+        -> roll.finish
+        (24, top, w, list_y - top) -> soft.wipe
+        (24, list_y + list_h, w, high - list_y - list_h) -> soft.wipe
+        (c1, list_y - 26, small, quiet, "Kind") -> window.write
+        -> kit.labels
+        roll.moving or kit.moving -> lively
+    }
+}
+
+#StartupPage(window:Window[most_w, most_h], ui:Ui[most_w, most_h], pen:Pen, kit:Kit, soft:Soft[most_w, most_h], startup:Startup, hand:Hand) {
+    +roll = Roll(window, ui)
+    +lively = false
+    moving -> yes:bool { lively -> yes }
+    draw <- dt:f64 {
+        +wide = window.wide_now
+        +high = window.high_now
+        +top = bar_h + 12
+        +h = high - top - 24
+        +w = wide - 48
+        (24, top, w, h) -> kit.card
+        +list_y = top + 70
+        +list_h = h - 84
+        (34, list_y, w - 20, list_h) -> kit.well
+        // Two rows of the list make one entry
+        +many = startup.count
+        (34, list_y, w - 20, list_h, many * 2, dt) -> roll.begin
+        *i : many {
+            +y = (i * 2 -> f64) -> roll.y_for
+            ? y + 14 < (list_y -> f64) or y + 44 > (list_y + list_h -> f64) { next }
+            +one = startup[i]
+            ? ((24 + w - 90, (y -> u64) + 16, one.on, one.mine) -> kit.toggle) != one.on {
+                (i, not one.on) -> startup.switch ! why { "\(one.name): \(why)" -> hand.tell }
+            }
+        }
+        -> soft.show
+        *i : many {
+            +row = i * 2 -> f64
+            +y = row -> roll.y_for
+            ? y < 1 or y + 60 < (list_y -> f64) or y > (list_y + list_h -> f64) { next }
+            +one = startup[i]
+            +yy = y -> u64
+            (54, yy + 8, w - 260, normal, one.on ? front ! quiet, one.name) -> pen.write
+            (54, yy + 31, w - 260, small, quiet, one.about.length > 0 ? one.about ! one.command) -> pen.write
+            (24 + w - 106, yy + 20, small, quiet, one.mine ? "" ! "part of the system") -> window.right
+            ? i + 1 < many { (54, yy + 58, w - 76, 1, 0x282B31) -> window.box }
+        }
+        ? many == 0 { (34, w - 20, list_y + 40, normal, quiet, "Nothing starts by itself") -> window.middle }
+        -> roll.finish
+        (24, top, w, list_y - top) -> soft.wipe
+        (24, list_y + list_h, w, high - list_y - list_h) -> soft.wipe
+        (44, top + 14, normal, front, "What starts when you log in") -> window.write
+        (44, top + 38, w - 60, small, hand.has_news ? canary ! quiet, hand.has_news ? hand.news ! "Your own entries can be switched off. Those of the system can only be looked at, because your desktop needs some of them.") -> pen.write
+        -> kit.labels
+        roll.moving or kit.moving -> lively
+    }
+}

@@ -1,26 +1,27 @@
 // How Canary looks: the colors, how numbers are said, and the pictures of the last minute
-<- computer { Computer, minute }
 <- letters { small, normal, big }
-<- num { min, root }
+<- num { min, max, root }
 <- window { Window }
 
 most_w = 2560
 most_h = 1600
 
-back = 0x161512
-lit = 0x211F1A
-edge = 0x35322A
-front = 0xEFEBDF
-quiet = 0x918B7B
+// The surface itself is `base` in soft.coal
+back = 0x26282D
+lit = 0x2E3138
+edge = 0x3A3E47
+front = 0xE8E9EC
+quiet = 0x8D919B
 canary = 0xFFD02E
-// The part of a picture below its line
-shade = 0x3D3414
+danger = 0xF2704A
+// What is pressed in is a little darker than the surface
+hole = 0x202227
 
-bar_h = 52
+bar_h = 72
 head_h = 50
-row_h = 26
-foot_h = 56
-slide_w = 12
+row_h = 30
+foot_h = 68
+slide_w = 14
 
 mixed <- (a:u32, b:u32, much:u64) -> c:u32 {
     +sum = 0
@@ -84,7 +85,7 @@ round_above <- x:u64 -> r:u64 {
     }
 }
 
-#Pen(window:Window[most_w, most_h], computer) {
+#Pen(window:Window[most_w, most_h]) {
     +shown:note[300] = ""
     // As much of it as fits
     short <- (size:u64, w:u64, text) -> t:text {
@@ -105,35 +106,57 @@ round_above <- x:u64 -> r:u64 {
     }
     write <- (x:u64, y:u64, w:u64, size:u64, color:u32, text) { (x, y, size, color, (size, w, text) -> short) -> window.write }
 
-    // The last minute as a line, the newest second at the right. `top` is how much the upper edge means.
-    picture <- (x:u64, y:u64, w:u64, h:u64, row:u64, top:u64, color:u32, filled:bool) {
-        +seen = computer.seen
-        ? seen < 2 { done }
-        +steps = minute - 1
-        *i : seen - 1 {
-            // From the newest to the oldest
-            +a = (top, (row, i + 1) -> computer.was) -> min
-            +b = (top, (row, i) -> computer.was) -> min
-            +left = x + w * (steps - i - 1) / steps
-            +right = x + w * (steps - i) / steps
-            +ya = y + h - a * h / top
-            +yb = y + h - b * h / top
-            ? filled {
-                *k : right - left {
-                    +up = (ya * (right - left - k) + yb * k) / (right - left)
-                    (left + k, up, 1, y + h - up, shade) -> window.box
-                }
-            }
-            (left -> f64, ya -> f64, right -> f64, yb -> f64, 1.5, color) -> window.line
-        }
-    }
+    write_right <- (x:u64, y:u64, w:u64, size:u64, color:u32, text) { (x, y, size, color, (size, w, text) -> short) -> window.right }
     grid <- (x:u64, y:u64, w:u64, h:u64) {
         *i : 1..4 { (x, y + h * i / 4, w, 1, lit) -> window.box }
         *i : 1..6 { (x + w * i / 6, y, 1, h, lit) -> window.box }
     }
-    fact <- (x:u64, y:u64, name:text, value:text) {
-        (x, y, small, quiet, name) -> window.write
-        (x, y + 18, normal, front, value) -> window.write
+    fact <- (x:u64, y:u64, w:u64, name:text, value:text) {
+        (x, y, w, small, quiet, name) -> write
+        (x, y + 17, w, normal, front, value) -> write
+    }
+}
+
+// A smooth line through the last minute, which glides to the left. Values come in with `put`, 0 is the newest.
+#Curve(window:Window[most_w, most_h]) {
+    +values:f64[61] = 0
+    +many:u64 = 60
+    put <- (ago:u64, x:u64) { x -> f64 -> values[ago] }
+    // How many seconds were really seen. The line starts there, and not with a wall.
+    begins <- seconds:u64 { seconds -> many }
+    // `part` is how much of this second has passed
+    // `fill` is how strong the color below the line is, 255 is all of it
+    draw <- (x:u64, y:u64, w:u64, h:u64, top:f64, part:f64, color:u32, fill:f64) {
+        +last_y = -1.0
+        +step = w > 200 ? 3 ! 2
+        +i = 0
+        * i <= w {
+            // The line is one second late, so that it always knows where it goes next
+            +ago = (w - i -> f64) * 58.0 / (w -> f64) + 1.0 - part
+            +k = ago -> u64
+            ? k + 1 >= many {
+                i + step -> i
+                next
+            }
+            +f = ago - (k -> f64)
+            +s = f * f * (3.0 - 2.0 * f)
+            +v = (values[k] * (1.0 - s) + values[k < 60 ? k + 1 ! 60] * s) / top
+            +py = (y + h -> f64) - (v > 1 ? 1.0 ! v) * (h -> f64)
+            ? last_y >= 0 {
+                ? fill != 0 { *c : step {
+                    +cy = last_y + (py - last_y) * (c -> f64) / (step -> f64) -> u64
+                    +x0 = x + i - step + c -> window.dots_for
+                    +x1 = x + i - step + c + 1 -> window.dots_for
+                    +top_row = cy -> window.row_for
+                    +low_row = y + h -> window.row_for
+                    +each = fill / ((h -> window.dots_for) -> f64)
+                    *row : top_row..low_row { *col : x0..x1 { (col, row, color, ((low_row - row -> f64) * each -> u64) -> u32) -> window.blend } }
+                } }
+                (x + i - step -> f64, last_y, x + i -> f64, py, 1.6, color) -> window.line
+            }
+            py -> last_y
+            i + step -> i
+        }
     }
 }
 

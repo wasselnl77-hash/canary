@@ -1,0 +1,45 @@
+// The part of a ring that is filled, with round ends, painted into its groove
+<- looks { most_w, most_h, mixed }
+<- math { angle, sin, cos, pi }
+<- motion { mid }
+<- window { Window }
+
+#Ring(window:Window[most_w, most_h]) {
+    // From the top to the right, `part` of 1 is all of it. r is the middle of the groove, and `thick` how wide the fill is.
+    <- (cx:f64, cy:f64, r:f64, thick:f64, part:f64, color:u32) {
+        +p = (part, 0.0, 0.9999) -> mid
+        ? p < 0.002 { done }
+        +by = window.drawn_by
+        +up = (0 -> window.row_for) -> f64
+        +x0 = cx * by
+        +y0 = cy * by + up
+        +rr = r * by
+        +half = thick * by / 2
+        +out = rr + half + 1
+        +end_is = p * 2 * pi
+        +ex = (end_is -> sin) * rr
+        +ey = -(end_is -> cos) * rr
+        *y : (y0 - out -> u64)..(y0 + out + 1 -> u64) { *x : (x0 - out -> u64)..(x0 + out + 1 -> u64) {
+            +dx = (x -> f64) + 0.5 - x0
+            +dy = (y -> f64) + 0.5 - y0
+            +d2 = dx * dx + dy * dy
+            ? d2 > out * out or d2 < (rr - half - 1) * (rr - half - 1) { next }
+            +far = d2.root - rr
+            +a = (dx, -dy) -> angle
+            ? a < 0 { a + 2 * pi -> a }
+            +edge = far < 0 ? -far - half ! far - half
+            ? a > end_is {
+                // Behind the end only the round caps
+                +c1 = ((dx - ex) * (dx - ex) + (dy - ey) * (dy - ey)).root - half
+                +c2 = (dx * dx + (dy + rr) * (dy + rr)).root - half
+                c1 < c2 ? c1 ! c2 -> edge
+            }
+            +cover = (0.5 - edge, 0.0, 1.0) -> mid
+            ? cover <= 0 { next }
+            // Round like a tube: its middle is brighter than its edges
+            +t = far / half
+            +shade = ((t * t * 90.0 + (dy + dx) / out * 26.0, 0.0, 110.0) -> mid) -> u64
+            (x, y, (color, 0x7A5400, shade) -> mixed, (cover * 255.0 -> u64) -> u32) -> window.blend
+        } }
+    }
+}

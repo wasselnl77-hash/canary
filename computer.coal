@@ -1,43 +1,93 @@
-// The whole computer: processor, memory, disks, network and graphics, now and during the last minute
+// The whole computer: processor, memory, every disk and network, graphics, battery, fans and temperatures, now and during the last minute
 <- os { Folder }
-<- reading { Peek, Row, numbers, line_end, cut }
+<- reading { Peek, numbers, line_end, cut, value_of, word_of }
 <- text { starts, trim }
 
 // How many seconds are remembered
 minute = 60
 most_cores = 64
+most_disks = 6
+most_nets = 6
+most_rooms = 8
+most_senses = 32
 
 // What is remembered, one row for each. Parts are in tenths of a percent, the others in bytes a second.
 cpu_row = 0
 memory_row = 1
-read_row = 2
-write_row = 3
-down_row = 4
-up_row = 5
-gpu_row = 6
-rows = 7
+gpu_row = 2
+video_row = 3
+battery_row = 4
+swap_row = 5
+cached_row = 6
+heat_row = 7
+// Two for each: reading and writing, receiving and sending
+disk_rows = 8
+net_rows = 20
+
+Disk = (name:note[24], model:note[48], size:u64, spins:bool, read:u64, written:u64, work:u64, active:u64)
+Net = (name:note[24], mac:note[24], ip:note[24], wireless:bool, up:bool, speed:u64, down_all:u64, up_all:u64)
+// A part of a disk that has files in it
+Room = (device:note[40], path:note[64], kind:note[16], size:u64, free:u64)
+// kind is 1 for degrees, 2 for fans in turns a minute, 3 for watts in tenths, 4 for volts in hundredths
+Sense = (kind:u64, chip:note[24], label:note[32], value:u64, file:note[80])
+Battery = (there:bool, percent:u64, status:note[16], power:u64, now:u64, full:u64, new_full:u64, rounds:u64, model:note[32])
 
 // How much there was of it since the last time, in a second
 per_second <- (new:u64, old:u64, ms:u64) = new > old and ms > 0 ? (new - old) * 1000 / ms ! 0
 part_of <- (x:u64, all:u64) = all == 0 ? 0 ! x >= all ? 1000 ! x * 1000 / all
 
-// The number behind a name like "MemFree:", 0 when it is not there
-value_of <- (text, name:text) -> n:u64 {
+// The number behind "avg10=" in the first line, in hundredths
+pressure_in <- text -> n:u64 {
     0 -> n
-    +from = 0
-    * from < text.length {
-        +to = (text, from) -> line_end
-        ? (text[from..to], name) -> starts {
-            (text[from + name.length..to] -> numbers).n[0] -> n
+    *i : text.length {
+        ? text[i] == '\n' { done }
+        ? text[i] == '=' {
+            +sum = 0
+            *b : text[i + 1..] {
+                ? b == ' ' { leave }
+                ? b != '.' { sum * 10 + b - '0' -> sum }
+            }
+            sum -> n
             done
         }
-        to + 1 -> from
+    }
+}
+
+// Reads the sensors on a core of its own. Some firmware needs a third of a second for one fan, and nobody should wait for that.
+// The answers go into a pipe: 32 numbers at once.
+Ask = (at:u64, kind:u64, file:note[80])
+#Feeler(linux) $core {
+    +peek = Peek(linux)
+    +asks:Ask[most_senses] = 0
+    +many:u64 = 0
+    +values:u64[most_senses] = 0
+    +slow:bool[most_senses] = false
+    +rounds:u64 = 0
+    learn <- a:Ask {
+        a -> asks[a.at]
+        a.at + 1 -> many
+    }
+    go <- pipe:u64 {
+        *i : many {
+            // Some of them take a while to answer, and keep Linux busy meanwhile. Those are not asked every time.
+            ? slow[i] and rounds % 16 != i % 16 { next }
+            +before = linux.clock.ms
+            (asks[i].file -> peek.read -> numbers).n[0] -> values[i]
+            linux.clock.ms - before > 4 -> slow[i]
+        }
+        rounds + 1 -> rounds
+        +r = (1, pipe, values, 256) -> linux.call
     }
 }
 
 #Computer(linux, peek) {
+    +feeler = Feeler(linux)
+    +pipe:u32[2] = 0
+    +asked = false
+    +raw:u64[most_senses] = 0
     +folder = Folder(linux)
-    +past:u64[420] = 0
+    +past:u64[1920] = 0
+    +core_past:u16[3840] = 0
     // Goes around: the newest one takes the place of the oldest
     +second:u64 = 0
     +times:u64 = 0
@@ -48,51 +98,127 @@ value_of <- (text, name:text) -> n:u64 {
     +many_cores:u64 = 0
     +ticks_passed:u64 = 0
     +name_is:note[64] = ""
-    +heat_file:note[64] = ""
+    +caches:note[64] = ""
+    +governor:note[24] = ""
+    +top_speed:u64 = 0
 
     +memory_all:u64 = 0
     +memory_free:u64 = 0
     +memory_cached:u64 = 0
+    +memory_buffers:u64 = 0
+    +memory_idle:u64 = 0
+    +memory_shared:u64 = 0
+    +memory_kernel:u64 = 0
     +swap_all:u64 = 0
     +swap_free:u64 = 0
+    +dirty_is:u64 = 0
+    +squeezed_from:u64 = 0
+    +squeezed_to:u64 = 0
 
-    +read_was:u64 = 0
-    +write_was:u64 = 0
-    +work_was:u64 = 0
-    +active_part:u64 = 0
-    +disk_is:note[64] = ""
-
-    +down_was:u64 = 0
-    +up_was:u64 = 0
-    +net_is:note[32] = ""
+    +disks:Disk[most_disks] = 0
+    +disk_many:u64 = 0
+    +nets:Net[most_nets] = 0
+    +net_many:u64 = 0
+    +rooms:Room[most_rooms] = 0
+    +room_many:u64 = 0
+    +senses:Sense[most_senses] = 0
+    +sense_many:u64 = 0
+    +cpu_heat:u64 = 0
+    +battery_is:Battery = 0
+    +battery_folder:note[64] = ""
 
     +gpu_folder:note[64] = ""
+    +gpu_name:note[48] = ""
+    +gpu_says = false
+    +gpu_sense:note[90] = ""
+    +file:note[8192] = ""
 
     // What never changes
     meet <- {
         +info = "/proc/cpuinfo" -> peek.read
-        +from = 0
-        * from < info.length {
-            +to = (info, from) -> line_end
-            ? (info[from..to], "model name") -> starts {
-                +at = from
-                * at < to and info[at] != ':' { at + 1 -> at }
-                ? at < to { ((info[at + 1..to] -> trim), 64) -> cut -> name_is }
-                leave
+        ((info, "model name\t: ") -> word_of, 64) -> cut -> name_is
+        "" -> caches
+        *i : 5 {
+            +kind:note[4] = ("/sys/devices/system/cpu/cpu0/cache/index\(i)/type" -> peek.read, 1) -> cut
+            +size:note[12] = (("/sys/devices/system/cpu/cpu0/cache/index\(i)/size" -> peek.read) -> trim, 10) -> cut
+            // The one for instructions is as big as the one for data
+            ? size.length > 0 and kind != "I" and caches.length < 40 {
+                // 4096K is easier to read as 4M
+                +k = (size[0..size.length - 1] -> numbers).n[0]
+                "\(caches)\(caches.length > 0 ? ", " ! "")\(k >= 1024 ? "\(k / 1024)M" ! "\(k)K")" -> caches
             }
-            to + 1 -> from
         }
-        *i : 16 {
-            +kind = "/sys/class/hwmon/hwmon\(i)/name" -> peek.read
-            ? ((kind, "k10temp") -> starts) or ((kind, "coretemp") -> starts) or ((kind, "cpu_thermal") -> starts) { "/sys/class/hwmon/hwmon\(i)/temp1_input" -> heat_file }
-        }
+        ("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq" -> peek.read -> numbers).n[0] / 1000 -> top_speed
         *i : 8 {
-            ? gpu_folder.length == 0 and ("/sys/class/drm/card\(i)/device/gpu_busy_percent" -> peek.has) { "/sys/class/drm/card\(i)/device" -> gpu_folder }
+            ? gpu_folder.length > 0 { leave }
+            +about = "/sys/class/drm/card\(i)/device/uevent" -> peek.read
+            ? about.length > 0 {
+                "/sys/class/drm/card\(i)/device" -> gpu_folder
+                +driver:note[20] = ((about, "DRIVER=") -> word_of, 20) -> cut
+                +number:note[20] = ((about, "PCI_ID=") -> word_of, 20) -> cut
+                "\(driver), \(number)" -> gpu_name
+                "\(gpu_folder)/gpu_busy_percent" -> peek.has -> gpu_says
+            }
+        }
+        -> find_senses
+        "/sys/class/power_supply" -> folder.open ! { done }
+        * folder.next {
+            ? folder.name.length > 30 or battery_folder.length > 0 { next }
+            ? ("/sys/class/power_supply/\(folder.name)/type" -> peek.read, "Battery") -> starts {
+                // A mouse has one, too, but that one doesn't keep the computer alive
+                ? ("/sys/class/power_supply/\(folder.name)/scope" -> peek.read, "Device") -> starts { next }
+                "/sys/class/power_supply/\(folder.name)" -> battery_folder
+            }
         }
     }
-    remember <- (row:u64, x:u64) {
-        x -> past[row * minute + second]
+    sense <- (kind:u64, chip:text, label:text, path:text) {
+        ? sense_many == most_senses or not (path -> peek.has) { done }
+        kind -> senses[sense_many].kind
+        chip -> senses[sense_many].chip
+        label -> senses[sense_many].label
+        path -> senses[sense_many].file
+        (sense_many, kind, path) ~> feeler.learn
+        sense_many + 1 -> sense_many
     }
+    find_senses <- {
+        *i : 16 {
+            +chip:note[24] = (("/sys/class/hwmon/hwmon\(i)/name" -> peek.read) -> trim, 24) -> cut
+            ? chip.length == 0 or chip == "ACAD" { next }
+            ? chip == "amdgpu" or chip == "i915" or chip == "xe" or chip == "nouveau" { "/sys/class/hwmon/hwmon\(i)" -> gpu_sense }
+            *k : 1..9 {
+                +label:note[32] = (("/sys/class/hwmon/hwmon\(i)/temp\(k)_label" -> peek.read) -> trim, 32) -> cut
+                (1, chip, label, "/sys/class/hwmon/hwmon\(i)/temp\(k)_input") -> sense
+            }
+            *k : 1..5 {
+                +label:note[32] = (("/sys/class/hwmon/hwmon\(i)/fan\(k)_label" -> peek.read) -> trim, 32) -> cut
+                (2, chip, label.length > 0 ? label ! "Fan \(k)", "/sys/class/hwmon/hwmon\(i)/fan\(k)_input") -> sense
+            }
+            (3, chip, "Power", "/sys/class/hwmon/hwmon\(i)/power1_input") -> sense
+            (3, chip, "Power", "/sys/class/hwmon/hwmon\(i)/power1_average") -> sense
+            (4, chip, "Voltage", "/sys/class/hwmon/hwmon\(i)/in0_input") -> sense
+        }
+    }
+    look_senses <- {
+        ? pipe[0] == 0 { +r = (293, pipe, 0x80800) -> linux.call }
+        +n = (0, pipe[0], raw, 256) -> linux.call
+        ? n == 256 { false -> asked }
+        ? not asked {
+            true -> asked
+            pipe[1] -> u64 ~> feeler.go
+        }
+        0 -> cpu_heat
+        *i : sense_many {
+            +x = raw[i]
+            +k = senses[i].kind
+            k == 1 ? x / 1000 ! k == 2 ? x ! k == 3 ? x / 100_000 ! x / 10 -> senses[i].value
+            +c = senses[i].chip
+            ? k == 1 and cpu_heat == 0 and (c == "k10temp" or c == "coretemp" or c == "cpu_thermal" or c == "zenpower") { x / 1000 -> cpu_heat }
+        }
+        // Without a better one, the board says something similar
+        ? cpu_heat == 0 { *i : sense_many { ? senses[i].chip == "acpitz" and senses[i].value > cpu_heat { senses[i].value -> cpu_heat } } }
+        (heat_row, cpu_heat * 10) -> remember
+    }
+    remember <- (row:u64, x:u64) { x -> past[row * minute + second] }
 
     look_cores <- {
         +stat = "/proc/stat" -> peek.read
@@ -110,51 +236,121 @@ value_of <- (text, name:text) -> n:u64 {
             +passed = all > all_was[which] ? all - all_was[which] ! 0
             ? which == 0 { passed -> ticks_passed }
             (busy > busy_was[which] ? busy - busy_was[which] ! 0, passed) -> part_of -> part[which]
+            ? which > 0 { part[which] -> u16 -> core_past[(which - 1) * minute + second] }
             busy -> busy_was[which]
             all -> all_was[which]
             which + 1 -> which
             to + 1 -> from
         }
         which > 0 ? which - 1 ! 0 -> many_cores
+        (("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor" -> peek.read) -> trim, 24) -> cut -> governor
     }
     look_memory <- {
         +info = "/proc/meminfo" -> peek.read
         (info, "MemTotal:") -> value_of -> memory_all
         (info, "MemAvailable:") -> value_of -> memory_free
+        (info, "MemFree:") -> value_of -> memory_idle
         (info, "Cached:") -> value_of -> memory_cached
+        (info, "Buffers:") -> value_of -> memory_buffers
+        (info, "Shmem:") -> value_of -> memory_shared
+        ((info, "Slab:") -> value_of) + ((info, "KernelStack:") -> value_of) + ((info, "PageTables:") -> value_of) -> memory_kernel
+        (info, "Dirty:") -> value_of -> dirty_is
         (info, "SwapTotal:") -> value_of -> swap_all
         (info, "SwapFree:") -> value_of -> swap_free
+        +z = "/sys/block/zram0/mm_stat" -> peek.read -> numbers
+        z.n[0] -> squeezed_from
+        z.n[2] -> squeezed_to
+        (memory_row, (memory_all - memory_free, memory_all) -> part_of) -> remember
+        (cached_row, (memory_cached, memory_all) -> part_of) -> remember
+        (swap_row, (swap_all - swap_free, swap_all) -> part_of) -> remember
     }
+    // Disks can come and go, so each is found again by its name
     look_disks <- ms:u64 {
-        +read = 0
-        +written = 0
-        +work = 0
+        +met:bool[most_disks] = false
         "/sys/block" -> folder.open ! { done }
         * folder.next {
-            ? folder.name.length > 30 { next }
+            ? folder.name.length > 24 { next }
             // Only real ones, not what is made of files or memory
             ? not ("/sys/block/\(folder.name)/device" -> peek.has) { next }
-            +r = ("/sys/block/\(folder.name)/stat" -> peek.read) -> numbers
-            ? r.n[2] + r.n[6] == 0 { next }
-            read + r.n[2] * 512 -> read
-            written + r.n[6] * 512 -> written
-            r.n[9] > work ? r.n[9] ! work -> work
-            ? disk_is.length == 0 { (("/sys/block/\(folder.name)/device/model" -> peek.read) -> trim, 64) -> cut -> disk_is }
+            +size = ("/sys/block/\(folder.name)/size" -> peek.read -> numbers).n[0] * 512
+            ? size == 0 { next }
+            +k = 0
+            * k < disk_many and disks[k].name != folder.name { k + 1 -> k }
+            ? k == most_disks { next }
+            +r = "/sys/block/\(folder.name)/stat" -> peek.read -> numbers
+            +first = k == disk_many
+            ? first {
+                k + 1 -> disk_many
+                folder.name -> disks[k].name
+                size -> disks[k].size
+                (("/sys/block/\(folder.name)/device/model" -> peek.read) -> trim, 48) -> cut -> disks[k].model
+                ("/sys/block/\(folder.name)/queue/rotational" -> peek.read -> numbers).n[0] == 1 -> disks[k].spins
+            }
+            true -> met[k]
+            +time = first ? 0 ! ms
+            (disk_rows + k * 2, (r.n[2] * 512, disks[k].read, time) -> per_second) -> remember
+            (disk_rows + k * 2 + 1, (r.n[6] * 512, disks[k].written, time) -> per_second) -> remember
+            (r.n[9] > disks[k].work and time > 0 ? r.n[9] - disks[k].work ! 0, time) -> part_of -> disks[k].active
+            r.n[2] * 512 -> disks[k].read
+            r.n[6] * 512 -> disks[k].written
+            r.n[9] -> disks[k].work
         }
-        (read_row, (read, read_was, ms) -> per_second) -> remember
-        (write_row, (written, write_was, ms) -> per_second) -> remember
-        (work > work_was ? work - work_was ! 0, ms) -> part_of -> active_part
-        read -> read_was
-        written -> write_was
-        work -> work_was
+        *k : disk_many { ? not met[k] {
+            (disk_rows + k * 2, 0) -> remember
+            (disk_rows + k * 2 + 1, 0) -> remember
+        } }
     }
-    look_network <- ms:u64 {
-        +down = 0
-        +up = 0
-        +best = 0
+    look_rooms <- {
+        ("/proc/self/mounts" -> peek.read, 8192) -> cut -> file
+        0 -> room_many
         +from = 0
+        * from < file.length and room_many < most_rooms {
+            +to = (file, from) -> line_end
+            +one = file[from..to]
+            to + 1 -> from
+            ? not ((one, "/dev/") -> starts) or ((one, "/dev/loop") -> starts) { next }
+            +a = 0
+            * a < one.length and one[a] != ' ' { a + 1 -> a }
+            +b = a + 1
+            * b < one.length and one[b] != ' ' { b + 1 -> b }
+            +c = b + 1
+            * c < one.length and one[c] != ' ' { c + 1 -> c }
+            ? c > one.length or a > 40 or b - a > 64 or c - b > 16 { next }
+            +again = false
+            *k : room_many { ? rooms[k].device == one[0..a] {
+                // The shortest path says best what it is
+                true -> again
+                ? b - a - 1 < rooms[k].path.length { one[a + 1..b] -> rooms[k].path }
+            } }
+            ? again { next }
+            one[0..a] -> rooms[room_many].device
+            one[a + 1..b] -> rooms[room_many].path
+            one[b + 1..c] -> rooms[room_many].kind
+            one[a + 1..b] -> peek.free -> rooms[room_many].free
+            peek.size -> rooms[room_many].size
+            ? rooms[room_many].size > 0 { room_many + 1 -> room_many }
+        }
+    }
+    // The address of a network, asked for with a socket that is good for nothing else
+    address_of <- name:text -> t:text {
+        +ask:u8[40] = 0
+        +n = name.length < 15 ? name.length ! 15
+        name[0..n] -> ask[0..]
+        +fd = (41, 2, 0x80002, 0) -> linux.call
+        "" -> gpu_line
+        ? fd >= 0 {
+            +r = (16, fd, 0x8915, ask[0..]) -> linux.call
+            ? r == 0 { "\(ask[20]).\(ask[21]).\(ask[22]).\(ask[23])" -> gpu_line }
+            +r2 = (3, fd) -> linux.call
+        }
+        gpu_line -> t
+    }
+    +gpu_line:note[64] = ""
+    look_network <- ms:u64 {
+        +met:bool[most_nets] = false
         // `peek` can only remember one file, and others are needed on the way
-        +file:note[8192] = ("/proc/net/dev" -> peek.read, 8192) -> cut
+        ("/proc/net/dev" -> peek.read, 8192) -> cut -> file
+        +from = 0
         * from < file.length {
             +to = (file, from) -> line_end
             +one = file[from..to]
@@ -163,48 +359,103 @@ value_of <- (text, name:text) -> n:u64 {
             * a < one.length and one[a] == ' ' { a + 1 -> a }
             +b = a
             * b < one.length and one[b] != ':' { b + 1 -> b }
-            ? b == one.length or b - a > 30 { next }
+            ? b == one.length or b - a > 24 { next }
+            +name = one[a..b]
             // No tunnels and bridges: what goes through them also goes through a real one
-            ? not ("/sys/class/net/\(one[a..b])/device" -> peek.has) { next }
+            ? not ("/sys/class/net/\(name)/device" -> peek.has) { next }
+            +k = 0
+            * k < net_many and nets[k].name != name { k + 1 -> k }
+            ? k == most_nets { next }
+            +first = k == net_many
+            ? first {
+                k + 1 -> net_many
+                name -> nets[k].name
+                (("/sys/class/net/\(name)/address" -> peek.read) -> trim, 24) -> cut -> nets[k].mac
+                "/sys/class/net/\(name)/phy80211" -> peek.has -> nets[k].wireless
+            }
+            true -> met[k]
+            +time = first ? 0 ! ms
             +r = one[b + 1..] -> numbers
-            down + r.n[0] -> down
-            up + r.n[8] -> up
-            ? r.n[0] >= best {
-                r.n[0] -> best
-                one[a..b] -> net_is
+            (net_rows + k * 2, (r.n[0], nets[k].down_all, time) -> per_second) -> remember
+            (net_rows + k * 2 + 1, (r.n[8], nets[k].up_all, time) -> per_second) -> remember
+            r.n[0] -> nets[k].down_all
+            r.n[8] -> nets[k].up_all
+            ? first or second % 5 == 0 {
+                ("/sys/class/net/\(name)/operstate" -> peek.read, "up") -> starts -> nets[k].up
+                ("/sys/class/net/\(name)/speed" -> peek.read -> numbers).n[0] -> nets[k].speed
+                name -> address_of -> nets[k].ip
             }
         }
-        (down_row, (down, down_was, ms) -> per_second) -> remember
-        (up_row, (up, up_was, ms) -> per_second) -> remember
-        down -> down_was
-        up -> up_was
+        *k : net_many { ? not met[k] {
+            (net_rows + k * 2, 0) -> remember
+            (net_rows + k * 2 + 1, 0) -> remember
+            false -> nets[k].up
+        } }
+    }
+    look_battery <- {
+        ? battery_folder.length == 0 { done }
+        +info = "\(battery_folder)/uevent" -> peek.read
+        +b:Battery = 0
+        true -> b.there
+        (info, "POWER_SUPPLY_CAPACITY=") -> value_of -> b.percent
+        ((info, "POWER_SUPPLY_STATUS=") -> word_of, 16) -> cut -> b.status
+        ((info, "POWER_SUPPLY_MODEL_NAME=") -> word_of, 32) -> cut -> b.model
+        (info, "POWER_SUPPLY_CYCLE_COUNT=") -> value_of -> b.rounds
+        (info, "POWER_SUPPLY_ENERGY_NOW=") -> value_of -> b.now
+        (info, "POWER_SUPPLY_ENERGY_FULL=") -> value_of -> b.full
+        (info, "POWER_SUPPLY_ENERGY_FULL_DESIGN=") -> value_of -> b.new_full
+        (info, "POWER_SUPPLY_POWER_NOW=") -> value_of -> b.power
+        ? b.full == 0 {
+            // Some count what flows instead: millionths of ampere hours, and volts make watts of them
+            +volts = ((info, "POWER_SUPPLY_VOLTAGE_NOW=") -> value_of) / 1000
+            ((info, "POWER_SUPPLY_CHARGE_NOW=") -> value_of) * volts / 1000 -> b.now
+            ((info, "POWER_SUPPLY_CHARGE_FULL=") -> value_of) * volts / 1000 -> b.full
+            ((info, "POWER_SUPPLY_CHARGE_FULL_DESIGN=") -> value_of) * volts / 1000 -> b.new_full
+            ((info, "POWER_SUPPLY_CURRENT_NOW=") -> value_of) * volts / 1000 -> b.power
+        }
+        b -> battery_is
+        (battery_row, b.percent * 10) -> remember
     }
 
     // Reads everything again. The first time only says where to count from.
     look <- ms:u64 {
         (second + 1) % minute -> second
         -> look_cores
-        -> look_memory
         (cpu_row, part[0]) -> remember
-        (memory_row, (memory_all - memory_free, memory_all) -> part_of) -> remember
+        -> look_memory
         ms -> look_disks
         ms -> look_network
-        ? gpu_folder.length > 0 { (gpu_row, (("\(gpu_folder)/gpu_busy_percent" -> peek.read) -> numbers).n[0] * 10) -> remember }
-        ? times == 0 {
-            // Since the start of the computer is not what anybody means by now
-            *i : 420 { 0 -> past[i] }
-            0 -> active_part
-        }
-        times < minute ? times + 1 ! minute -> times
+        -> look_senses
+        -> look_battery
+        ? times % 10 == 0 { -> look_rooms }
+        -> glance_at_gpu
+        (gpu_row, gpu_times > 0 ? gpu_sum / gpu_times ! 0) -> remember
+        0 -> gpu_sum
+        0 -> gpu_times
+        ? times == 0 { *k : disk_many { 0 -> disks[k].active } }
+        times + 1 -> times
+    }
+    // The chip only says what it does at this very moment, so it is asked several times a second and the middle counts
+    +gpu_sum:u64 = 0
+    +gpu_times:u64 = 0
+    glance_at_gpu <- {
+        ? not gpu_says { done }
+        gpu_sum + ("\(gpu_folder)/gpu_busy_percent" -> peek.read -> numbers).n[0] * 10 -> gpu_sum
+        gpu_times + 1 -> gpu_times
+    }
+    // What the programs say together, where the chip itself says nothing
+    gpu_work <- (all:u64, video:u64) {
+        ? not gpu_says { (gpu_row, all) -> remember }
+        (video_row, video) -> remember
     }
 
     // `ago` seconds ago, 0 is now
     was <- (row:u64, ago:u64) -> x:u64 { past[row * minute + (second + minute - ago) % minute] -> x }
     now <- row:u64 -> x:u64 { past[row * minute + second] -> x }
+    core_was <- (i:u64, ago:u64) -> x:u64 { core_past[i * minute + (second + minute - ago) % minute] -> x }
     // How many of them were really seen
-    seen -> n:u64 { times > 0 ? times - 1 ! 0 -> n }
+    seen -> n:u64 { (times > minute ? minute ! times) -> n }
     highest <- row:u64 -> x:u64 {
-        0 -> x
         +most = 0
         *i : minute { past[row * minute + i] > most ? past[row * minute + i] ! most -> most }
         most -> x
@@ -214,6 +465,10 @@ value_of <- (text, name:text) -> n:u64 {
     cores -> n:u64 { many_cores -> n }
     core <- i:u64 -> x:u64 { part[i + 1] -> x }
     processor -> t:text { name_is -> t }
+    cache_sizes -> t:text { caches -> t }
+    mode -> t:text { governor -> t }
+    // In MHz
+    top -> n:u64 { top_speed -> n }
     // Of all cores together, in MHz
     speed -> n:u64 {
         +sum = 0
@@ -221,7 +476,7 @@ value_of <- (text, name:text) -> n:u64 {
         many_cores == 0 ? 0 ! sum / many_cores / 1000 -> n
     }
     // In degrees, 0 when nobody knows
-    heat -> n:u64 { heat_file.length == 0 ? 0 ! ((heat_file -> peek.read) -> numbers).n[0] / 1000 -> n }
+    heat -> n:u64 { cpu_heat -> n }
     // In seconds
     awake -> n:u64 {
         +sum = 0
@@ -231,36 +486,59 @@ value_of <- (text, name:text) -> n:u64 {
         }
         sum -> n
     }
+    handles -> n:u64 { ("/proc/sys/fs/file-nr" -> peek.read -> numbers).n[0] -> n }
+    // How often programs had to wait for it during the last ten seconds, in hundredths of a percent: "cpu", "memory" or "io"
+    pressure <- what:text -> n:u64 { "/proc/pressure/\(what)" -> peek.read -> pressure_in -> n }
 
     // In KB
     memory -> n:u64 { memory_all -> n }
     available -> n:u64 { memory_free -> n }
     cached -> n:u64 { memory_cached -> n }
+    buffers -> n:u64 { memory_buffers -> n }
+    idle -> n:u64 { memory_idle -> n }
+    shared -> n:u64 { memory_shared -> n }
+    kernel -> n:u64 { memory_kernel -> n }
+    dirty -> n:u64 { dirty_is -> n }
     swap -> n:u64 { swap_all -> n }
     swapped -> n:u64 { swap_all - swap_free -> n }
+    // What was pressed together in memory instead of going to a disk, in bytes: before and after
+    squeezed -> n:u64 { squeezed_from -> n }
+    squeezed_into -> n:u64 { squeezed_to -> n }
 
-    disk -> t:text { disk_is -> t }
-    active -> n:u64 { active_part -> n }
-    network -> t:text { net_is -> t }
-    received -> n:u64 { down_was -> n }
-    sent -> n:u64 { up_was -> n }
+    disk_count -> n:u64 { disk_many -> n }
+    disk <- i:u64 -> d:Disk { disks[i] -> d }
+    net_count -> n:u64 { net_many -> n }
+    net <- i:u64 -> n:Net { nets[i] -> n }
+    room_count -> n:u64 { room_many -> n }
+    room <- i:u64 -> r:Room { rooms[i] -> r }
+    sense_count -> n:u64 { sense_many -> n }
+    sense_at <- i:u64 -> s:Sense { senses[i] -> s }
+    battery -> b:Battery { battery_is -> b }
+    disks_now -> n:u64 {
+        +sum = 0
+        *i : disk_many * 2 { sum + (disk_rows + i -> now) -> sum }
+        sum -> n
+    }
 
     has_gpu -> yes:bool { gpu_folder.length > 0 -> yes }
-    gpu_memory -> n:u64 { (("\(gpu_folder)/mem_info_vram_total" -> peek.read) -> numbers).n[0] -> n }
-    gpu_used -> n:u64 { (("\(gpu_folder)/mem_info_vram_used" -> peek.read) -> numbers).n[0] -> n }
-}
-
-test "values by their names" {
-    +t = "MemTotal:  7329552 kB\nMemFree: 12 kB\nCached: 5 kB\n"
-    must ((t, "MemTotal:") -> value_of) == 7329552
-    must ((t, "Cached:") -> value_of) == 5
-    must ((t, "SwapFree:") -> value_of) == 0
+    gpu -> t:text { gpu_name -> t }
+    gpu_number <- name:text -> n:u64 { ("\(gpu_folder)/\(name)" -> peek.read -> numbers).n[0] -> n }
+    // Degrees, tenths of a watt and MHz, 0 when nobody knows
+    gpu_heat -> n:u64 { gpu_sense.length == 0 ? 0 ! ("\(gpu_sense)/temp1_input" -> peek.read -> numbers).n[0] / 1000 -> n }
+    gpu_power -> n:u64 {
+        0 -> n
+        ? gpu_sense.length == 0 { done }
+        +a = ("\(gpu_sense)/power1_average" -> peek.read -> numbers).n[0]
+        (a > 0 ? a ! ("\(gpu_sense)/power1_input" -> peek.read -> numbers).n[0]) / 100_000 -> n
+    }
+    gpu_speed -> n:u64 { gpu_sense.length == 0 ? 0 ! ("\(gpu_sense)/freq1_input" -> peek.read -> numbers).n[0] / 1_000_000 -> n }
 }
 
 test "parts and seconds" {
     must ((1, 4) -> part_of) == 250 and ((5, 4) -> part_of) == 1000 and ((5, 0) -> part_of) == 0
     must ((3000, 1000, 500) -> per_second) == 4000
     must ((1, 2, 500) -> per_second) == 0 and ((2, 1, 0) -> per_second) == 0
+    must ("some avg10=15.62 avg60=1\nfull avg10=3" -> pressure_in) == 1562 and ("" -> pressure_in) == 0
 }
 
 test "this computer" {
@@ -268,10 +546,14 @@ test "this computer" {
     +c = Computer(linux, peek)
     -> c.meet
     0 -> c.look
-    must c.seen == 0 and (read_row -> c.now) == 0
+    must c.seen == 1
+    *i : c.disk_count * 2 { must (disk_rows + i -> c.now) == 0 }
+    *i : c.net_count * 2 { must (net_rows + i -> c.now) == 0 }
     1000 -> c.look
-    must c.seen == 1 and c.cores > 0 and c.memory > c.available
+    must c.seen == 2 and c.cores > 0 and c.memory > c.available
     must (cpu_row -> c.now) <= 1000 and (memory_row -> c.now) > 0
     must (memory_row -> c.highest) >= (memory_row -> c.now)
     must c.awake > 0
+    *i : c.room_count { must (i -> c.room).free <= (i -> c.room).size }
+    <~ c
 }

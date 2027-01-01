@@ -1,0 +1,60 @@
+// What ends crumbles to dust
+<- motion { mid }
+<- window { Window }
+
+most_dust = 9000
+
+// How bright a color is, up to 765
+bright_of <- c:u32 -> b:u64 { (c >> 16 & 255) + (c >> 8 & 255) + (c & 255) -> u64 -> b }
+
+// Little pieces that were a part of the window, fall down and go out
+#Dust[wide, high](window:Window[wide, high], linux) {
+    +x:f64[most_dust] = 0
+    +y:f64[most_dust] = 0
+    +vx:f64[most_dust] = 0
+    +vy:f64[most_dust] = 0
+    +life:f64[most_dust] = 0
+    +color:u32[most_dust] = 0
+    +next_one:u64 = 0
+    +left:f64 = 0
+
+    chance -> r:f64 { ((linux.random.next >> 12) -> f64) / 4503599627370496.0 -> r }
+    // Everything in this box that is not as dark as the back falls apart, from the left to the right
+    crumble <- (bx:u64, by:u64, w:u64, h:u64, back:u32, force:f64) {
+        *j : h / 2 { *i : w / 2 {
+            +c = (bx + i * 2, by + j * 2) -> window.color_at
+            // What is written there falls, and a few grains of the plate below it
+            +b = c -> bright_of
+            +dark_is = back -> bright_of
+            ? b < dark_is + 12 or b < dark_is + 90 and chance > 0.12 { next }
+            // Plain boxes have too many dots, a part of them is enough
+            ? w * h > 12000 and chance > 0.45 { next }
+            +k = next_one
+            (next_one + 1) % most_dust -> next_one
+            (bx + i * 2 -> f64) -> x[k]
+            (by + j * 2 -> f64) -> y[k]
+            (chance - 0.35) * force -> vx[k]
+            (chance - 0.75) * force -> vy[k]
+            0.7 + chance * 0.9 + (i -> f64) / (w -> f64) -> life[k]
+            c -> color[k]
+        } }
+        3.0 -> left
+    }
+    falls -> yes:bool { left > 0 -> yes }
+    draw <- dt:f64 {
+        ? left <= 0 { done }
+        left - dt -> left
+        *k : most_dust {
+            ? life[k] <= 0 { next }
+            life[k] - dt -> life[k]
+            vy[k] + 620.0 * dt -> vy[k]
+            x[k] + vx[k] * dt -> x[k]
+            y[k] + vy[k] * dt -> y[k]
+            ? x[k] < 0 or y[k] < 0 { next }
+            +m = (life[k] * 2.0, 0.0, 1.0) -> mid
+            +px = x[k] -> u64
+            +py = y[k] -> u64
+            *q : 4 { (px + q % 2, py + q / 2, color[k], (m * 255.0 -> u64) -> u32) -> window.mix }
+        }
+    }
+}

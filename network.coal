@@ -1,0 +1,192 @@
+// Who talks to whom: every TCP and UDP connection, and the program it belongs to
+<- data { List }
+<- os { Folder }
+<- processes { Processes, Key, letters_at, holds, flip }
+<- reading { Peek, numbers, line_end, cut }
+<- text { starts, trim, word, after_word, find }
+
+// kind is 0 for TCP, 1 for UDP. `id` is 0 when nobody says whose it is, which is so for programs of others.
+Talk = (kind:u64, here:note[56], there:note[56], state:u64, inode:u64, id:u64, name:note[32])
+states = ["", "connected", "calling", "answering", "ending", "ending", "ending", "closed", "ending", "ending", "listening", "ending", "calling"]
+
+by_program = 0
+by_here = 1
+by_there = 2
+by_talk_state = 3
+
+hex_at <- (text, at:u64, many:u64) -> n:u64 {
+    +sum = 0
+    *i : at..at + many {
+        ? i >= text.length { leave }
+        +c = text[i]
+        sum << 4 | (c >= '0' and c <= '9' ? c - '0' ! c >= 'A' and c <= 'F' ? c - 'A' + 10 ! c >= 'a' and c <= 'f' ? c - 'a' + 10 ! 0) -> sum
+    }
+    sum -> n
+}
+
+// Addresses in /proc/net are groups of four bytes, each group the wrong way around, and a port behind it
+#Address {
+    +line:note[56] = ""
+    <- text -> t:text {
+        ? text.length == 13 {
+            +n = (text, 0, 8) -> hex_at
+            +port = (text, 9, 4) -> hex_at
+            ? n == 0 { "any:\(port)" -> line } ! { "\(n & 255).\(n >> 8 & 255).\(n >> 16 & 255).\(n >> 24 & 255):\(port)" -> line }
+            line -> t
+            done
+        }
+        ? text.length != 37 {
+            "?" -> line
+            line -> t
+            done
+        }
+        +groups:u64[8] = 0
+        *i : 4 {
+            +n = (text, i * 8, 8) -> hex_at
+            (n & 255) << 8 | n >> 8 & 255 -> groups[i * 2]
+            (n >> 16 & 255) << 8 | n >> 24 & 255 -> groups[i * 2 + 1]
+        }
+        +port = (text, 33, 4) -> hex_at
+        +zeros = 0
+        *g : groups { ? g == 0 { zeros + 1 -> zeros } }
+        ? zeros == 8 { "any:\(port)" -> line }
+        ! ? groups[5] == 0xFFFF and zeros >= 5 { "\(groups[6] >> 8).\(groups[6] & 255).\(groups[7] >> 8).\(groups[7] & 255):\(port)" -> line }
+        ! {
+            // The longest row of zeros is left out
+            +best = 8
+            +long = 1
+            *i : 8 {
+                +k = i
+                * k < 8 and groups[k] == 0 { k + 1 -> k }
+                ? k - i > long {
+                    i -> best
+                    k - i -> long
+                }
+            }
+            "[" -> line
+            +i = 0
+            * i < 8 {
+                ? i == best {
+                    "\(line)::" -> line
+                    i + long -> i
+                    next
+                }
+                "\(line)\(i > 0 and i != best + long ? ":" ! "")\(groups[i]:hex)" -> line
+                i + 1 -> i
+            }
+            "\(line)]:\(port)" -> line
+        }
+        line -> t
+    }
+}
+
+#Network(linux, peek, all:Processes) {
+    +folder = Folder(linux)
+    +address = Address()
+    +talks = List[1024, Talk]()
+    +order = List[1024, Key]()
+    // The numbers of all connections in order, to find them quickly
+    +inodes = List[1024, Key]()
+    +file:note[65536] = ""
+
+    read <- (path:text, kind:u64) {
+        path -> peek.read -> file
+        +from = file -> first_line
+        * from < file.length and talks.room > 0 {
+            +to = (file, from) -> line_end
+            +one = file[from..to] -> trim
+            to + 1 -> from
+            +rest = one -> after_word
+            +rest2 = rest -> after_word
+            +rest3 = rest2 -> after_word
+            +t:Talk = 0
+            kind -> t.kind
+            rest -> word -> address -> t.here
+            rest2 -> word -> address -> t.there
+            (rest3, 0, 2) -> hex_at -> t.state
+            ? t.state > 12 { 0 -> t.state }
+            // UDP knows no states: 7 only means that nobody is at the other end
+            ? kind == 1 { t.state == 1 ? 1 ! 10 -> t.state }
+            +row = rest3 -> numbers
+            row.n[6] -> t.inode
+            ? t.inode > 0 { (t.inode, 0, talks.count) -> inodes }
+            t -> talks
+        }
+    }
+    first_line <- text -> to:u64 { ((text, 0) -> line_end) + 1 -> to }
+    // Reads everything again. Goes through the open files of all programs, so this is only for when somebody looks.
+    look <- {
+        -> talks.clear
+        -> inodes.clear
+        ("/proc/net/tcp", 0) -> read
+        ("/proc/net/tcp6", 0) -> read
+        ("/proc/net/udp", 1) -> read
+        ("/proc/net/udp6", 1) -> read
+        -> inodes.sort
+        *i : all.running {
+            +p = i -> all.nth
+            ? p.kernel or not p.readable { next }
+            "/proc/\(p.id)/fd" -> folder.open ! { next }
+            * folder.next {
+                +to = "/proc/\(p.id)/fd/\(folder.name)" -> peek.leads
+                ? not ((to, "socket:[") -> starts) { next }
+                +inode = (to[8..to.length - 1] -> numbers).n[0]
+                +low = 0
+                +high = inodes.count
+                * low < high {
+                    +mid = (low + high) / 2
+                    ? inodes[mid].a < inode { mid + 1 -> low } ! { mid -> high }
+                }
+                ? low < inodes.count and inodes[low].a == inode {
+                    +t = talks[inodes[low].at]
+                    p.id -> t.id
+                    p.name -> t.name
+                    t -> talks[inodes[low].at]
+                }
+            }
+        }
+    }
+    // 0 shows all of them, 1 what is connected, 2 who waits for others
+    arrange <- (by:u64, down:bool, words:text, only:u64) {
+        -> order.clear
+        *i : talks.count {
+            +t = talks[i]
+            ? only == 1 and t.state != 1 or only == 2 and t.state != 10 { next }
+            ? not ((t.name, words) -> holds) and not ((t.here, words) -> holds) and not ((t.there, words) -> holds) { next }
+            +what:note[56] = by == by_program ? t.name ! by == by_here ? t.here ! by == by_there ? t.there ! states[t.state]
+            // Those without a name come last
+            +a = what.length == 0 ? 0xFFFFFFFFFFFFFFFE ! ((what, 0) -> letters_at)
+            ? down { a ^ flip -> a }
+            (a, (what, 8) -> letters_at, i) -> order
+        }
+        -> order.sort
+    }
+    count -> n:u64 { order.count -> n }
+    at <- i:u64 -> t:Talk { talks[order[i].at] -> t }
+    all_of_them -> n:u64 { talks.count -> n }
+    of <- id:u64 -> n:u64 {
+        +sum = 0
+        *i : talks.count { ? talks[i].id == id { sum + 1 -> sum } }
+        sum -> n
+    }
+}
+
+test "addresses" {
+    +a = Address()
+    must ("0100007F:1F90" -> a) == "127.0.0.1:8080"
+    must ("00000000:0016" -> a) == "any:22"
+    must ("00000000000000000000000000000000:0016" -> a) == "any:22"
+    must ("B80D01200000000000000000010000FF:0050" -> a) == "[2001:db8::ff00:1]:80"
+    must ("0000000000000000FFFF00000100007F:0050" -> a) == "127.0.0.1:80"
+    must ("00000000000000000000000001000000:0050" -> a) == "[::1]:80"
+}
+
+test "everybody is listed" {
+    +peek = Peek(linux)
+    +all = Processes(linux, peek)
+    (0, 0) -> all.look
+    +net = Network(linux, peek, all)
+    -> net.look
+    (by_program, false, "", 0) -> net.arrange
+    must net.count == net.all_of_them
+}

@@ -33,6 +33,33 @@ line_end <- (text, from:u64) -> to:u64 {
     * to < text.length and text[to] != '\n' { to + 1 -> to }
 }
 
+// The number behind a name like "MemFree:", 0 when it is not there
+value_of <- (text, name:text) -> n:u64 {
+    0 -> n
+    +from = 0
+    * from < text.length {
+        +to = (text, from) -> line_end
+        ? to - from >= name.length and text[from..from + name.length] == name {
+            (text[from + name.length..to] -> numbers).n[0] -> n
+            done
+        }
+        to + 1 -> from
+    }
+}
+// The same when it is a word
+word_of <- (text, name:text) -> t:text {
+    text[0..0] -> t
+    +from = 0
+    * from < text.length {
+        +to = (text, from) -> line_end
+        ? to - from >= name.length and text[from..from + name.length] == name {
+            text[from + name.length..to] -> t
+            done
+        }
+        to + 1 -> from
+    }
+}
+
 // Not more than `most` bytes of it, and no half letters
 cut <- (text, most:u64) -> t:text {
     +n = text.length < most ? text.length ! most
@@ -56,6 +83,7 @@ program_name <- text -> t:text {
     +name:u8[512] = 0
     +bytes:u8[65536] = 0
     +facts:u8[256] = 0
+    +link:u8[512] = 0
 
     call_it <- text {
         +short = (text, 511) -> cut
@@ -80,6 +108,12 @@ program_name <- text -> t:text {
         path -> call_it
         +r = (21, name[0..], 0) -> linux.call
         r == 0 -> yes
+    }
+    // Where a link leads to, empty when it leads nowhere
+    leads <- path:text -> t:text {
+        path -> call_it
+        +n = (89, name[0..], link[0..], 512) -> linux.call
+        link[0..n > 0 ? n -> u64 ! 0] -> t
     }
     // Who it belongs to
     owner <- path:text -> id:u64 {
@@ -115,8 +149,15 @@ test "lines, names and cutting" {
     must (("hä", 2) -> cut) == "h"
 }
 
+test "values by their names" {
+    +t = "MemTotal:  7329552 kB\nMemFree: 12 kB\nCached: 5 kB\nDRIVER=amdgpu\n"
+    must ((t, "MemTotal:") -> value_of) == 7329552 and ((t, "Cached:") -> value_of) == 5 and ((t, "SwapFree:") -> value_of) == 0
+    must ((t, "DRIVER=") -> word_of) == "amdgpu"
+}
+
 test "files of the system" {
     +peek = Peek(linux)
+    must ("/proc/self/exe" -> peek.leads).length > 3 and ("/proc" -> peek.leads).length == 0
     must ("/proc/self/stat" -> peek.read).length > 20
     must ("/there/is/nothing" -> peek.read).length == 0
     must ("/proc" -> peek.has) and not ("/there" -> peek.has)

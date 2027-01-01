@@ -1,0 +1,366 @@
+// Every part of the computer: the list of them, the last minute of the one that was picked, and everything there is to know about it
+<- computer { Computer, Disk, Net, Room, Sense, Battery, minute, part_of, cpu_row, memory_row, gpu_row, video_row, battery_row, swap_row, cached_row, heat_row, disk_rows, net_rows }
+<- kit { Kit, at_left, in_middle, at_right }
+<- letters { small, normal, big }
+<- looks { Say, Pen, Curve, mixed, warmth, round_above, most_w, most_h, edge, front, quiet, canary, danger, hole, bar_h }
+<- motion { mid, near_to }
+<- num { min, max }
+<- processes { Processes, by_cpu, by_memory }
+<- reading { Peek }
+<- soft { Soft, Shape, base }
+<- text { trim }
+<- ui { Ui }
+<- window { Window, key, up_key, down_key, turned }
+
+a_cpu = 0
+a_memory = 1
+a_gpu = 2
+a_disk = 3
+a_net = 4
+a_battery = 5
+sensors = 6
+
+item_h = 62
+second_color = 0xB9BDC7
+
+Item = (kind:u64, at:u64)
+
+#Hardware(window:Window[most_w, most_h], ui:Ui[most_w, most_h], pen:Pen, say:Say, kit:Kit, soft:Soft[most_w, most_h], curve:Curve, computer:Computer, all:Processes) {
+    +items:Item[20] = 0
+    +many:u64 = 0
+    +picked:u64 = 0
+    +first:u64 = 0
+    +facts_x:u64 = 0
+    +facts_y:u64 = 0
+    +facts_w:u64 = 0
+    +fact_i:u64 = 0
+    +top_was:f64 = 1000
+
+    // Another one needs other shapes
+    which -> n:u64 { picked + 1 -> n }
+    add <- (kind:u64, at:u64) {
+        ? many == 20 { done }
+        (kind, at) -> items[many]
+        many + 1 -> many
+    }
+    find_items <- {
+        0 -> many
+        (a_cpu, 0) -> add
+        (a_memory, 0) -> add
+        ? computer.has_gpu { (a_gpu, 0) -> add }
+        *i : computer.disk_count { (a_disk, i) -> add }
+        *i : computer.net_count { (a_net, i) -> add }
+        ? computer.battery.there { (a_battery, 0) -> add }
+        ? computer.sense_count > 0 { (sensors, 0) -> add }
+        ? picked >= many { 0 -> picked }
+    }
+    row_for <- it:Item -> r:u64 {
+        it.kind == a_cpu ? cpu_row ! it.kind == a_memory ? memory_row ! it.kind == a_gpu ? gpu_row ! it.kind == a_disk ? disk_rows + it.at * 2 ! it.kind == a_net ? net_rows + it.at * 2 ! it.kind == a_battery ? battery_row ! heat_row -> r
+    }
+    // The row that is shown as a second line, 999 for none
+    second_for <- it:Item -> r:u64 {
+        it.kind == a_memory ? swap_row ! it.kind == a_gpu ? video_row ! it.kind == a_disk or it.kind == a_net ? (it -> row_for) + 1 ! 999 -> r
+    }
+    top_for <- it:Item -> t:u64 {
+        1000 -> t
+        ? it.kind == a_disk or it.kind == a_net { ((it -> row_for -> computer.highest, (it -> row_for) + 1 -> computer.highest) -> max) -> round_above -> t }
+    }
+    fact <- (name:text, value:text) {
+        +each = facts_w / 4
+        (facts_x + fact_i % 4 * each, facts_y + fact_i / 4 * 46, each - 8, name, value) -> pen.fact
+        fact_i + 1 -> fact_i
+    }
+    // A bar with its name above it
+    bar <- (x:u64, y:u64, w:u64, name:text, value:text, part:u64) {
+        (x, y, w / 2, small, front, name) -> pen.write
+        (x + w, y, w / 2, small, quiet, value) -> pen.write_right
+        (x, y + 18, w, 6, 3, 0x2E3138) -> window.round
+        +long = w * part / 1000
+        ? long > 5 { (x, y + 18, long, 6, 3, part > 900 ? danger ! canary) -> window.round }
+    }
+
+    // Only the big graph, over the rest of the last picture
+    glide <- part:f64 {
+        (graph_x, graph_y, graph_w, graph_h) -> soft.wipe
+        (part, true) -> graph
+    }
+    +graph_x:u64 = 0
+    +graph_y:u64 = 0
+    +graph_w:u64 = 0
+    +graph_h:u64 = 0
+    graph <- (part:f64, glides:bool) {
+        +e = ui.event
+        +it = items[picked]
+        +row = it -> row_for
+        +second = it -> second_for
+        +most = it -> top_for
+        +cy = graph_y
+        +ch = graph_h
+        +gx = graph_x + 6
+        +gw = graph_w - 12
+        +moved = glides ? part ! 1.0
+        (top_was, most -> f64, 0.12) -> near_to -> top_was
+        ? top_was < (most -> f64) * 0.5 or top_was > (most -> f64) * 20 { most -> f64 -> top_was }
+        computer.seen -> curve.begins
+        *i : 1..4 { (gx, cy + ch * i / 4, gw, 1, 0x282B31) -> window.box }
+        ? second != 999 {
+            *a : minute { (a, (second, a) -> computer.was) -> curve.put }
+            (gx, cy + 10, gw, ch - 20, top_was, moved, second_color, 30) -> curve.draw
+        }
+        *a : minute { (a, (row, a) -> computer.was) -> curve.put }
+        (gx, cy + 10, gw, ch - 20, top_was, moved, canary, 74) -> curve.draw
+
+        // What it was at the moment below the mouse, and who did it
+        ? e.x > gx and e.x < gx + gw and e.y > cy and e.y < cy + ch {
+            +ago = (gx + gw - e.x) * 58 / gw
+            ? ago + 1 < computer.seen {
+                (e.x, cy + 8, 1, ch - 16, quiet) -> window.box
+                +v = (row, ago) -> computer.was
+                +with_names = it.kind == a_cpu or it.kind == a_memory
+                +names = 0
+                ? with_names {
+                    (ago, it.kind == a_cpu ? by_cpu ! by_memory) -> all.accuse
+                    *i : 5 { ? (i -> all.blame) < 4096 { names + 1 -> names } }
+                }
+                +bh = 34 + names * 19 + (names > 0 ? 3 ! 0)
+                +bx = e.x + 210 < gx + gw ? e.x + 12 ! e.x - 202
+                +by = cy + 12
+                (bx, by, 190, bh, 12, 0x33373F) -> window.round
+                +value:note[40] = it.kind == sensors ? "\(v / 10) °C" ! most == 1000 ? v -> say.percent ! (v -> say.speed)
+                (bx + 12, by + 9, small, front, "\(value), \(ago) s ago") -> window.write
+                ? with_names {
+                    *i : names {
+                        +slot = i -> all.blame
+                        (bx + 12, by + 30 + i * 19, 105, small, quiet, slot -> all.slot_called) -> pen.write
+                        (bx + 178, by + 30 + i * 19, small, canary, it.kind == a_cpu ? ((slot, ago) -> all.cpu_ago) -> say.percent ! ((((slot, ago) -> all.memory_ago) * 1024) -> say.bytes)) -> window.right
+                    }
+                }
+            }
+        }
+    }
+    draw <- (part:f64, glides:bool) {
+        -> find_items
+        +wide = window.wide_now
+        +high = window.high_now
+        +e = ui.event
+        +top = bar_h + 12
+        +h = high - top - 24
+        +list_w = 232
+        (24, top, list_w, h) -> kit.card
+        (34, top + 10, list_w - 20, h - 20) -> kit.well
+        +fit = (h - 32) / item_h
+        ? e.what == turned and e.x < 24 + list_w { e.turn < 0 ? (first > 0 ? first - 1 ! 0) ! first + 1 -> first }
+        ? e.what == key and not ui.is_writing {
+            ? e.key == down_key { (picked + 1, many - 1) -> min -> picked }
+            ? e.key == up_key and picked > 0 { picked - 1 -> picked }
+            ? picked < first { picked -> first }
+            ? picked >= first + fit { picked + 1 - fit -> first }
+        }
+        (first, many > fit ? many - fit ! 0) -> min -> first
+        +shown = (fit, many - first) -> min
+        *i : shown { ? (38, top + 16 + i * item_h, list_w - 28, item_h - 4, 4) -> ui.spot { first + i -> picked } }
+        +at = (0x8000000000001, (picked -> f64) - (first -> f64), 17.0, 0.68) -> kit.swing
+        ? picked >= first and picked < first + fit { (40, (top + 16 -> f64) + at * (item_h -> f64), list_w - 32 -> f64, item_h - 6 -> f64, 13, 4, 0x2F333B, top + 10 -> f64, top + h - 10 -> f64) -> soft.moves }
+
+        +it = items[picked]
+        +x = 24 + list_w + 22
+        +w = wide - 24 - x
+        (x, top, w, h) -> kit.card
+        +deep = it.kind == a_cpu ? 172 + (computer.cores - 1) / 16 * 40 ! it.kind == a_memory ? 190 ! it.kind == a_disk ? 180 ! it.kind == a_battery ? 130 ! it.kind == sensors ? h / 2 ! it.kind == a_gpu ? 150 ! 130
+        +cy = top + 78
+        +ch = h - 78 - deep - 20
+        (x + 18, cy, w - 36, ch) -> kit.well
+        // The cores get a little groove each
+        +n = computer.cores
+        +in_line = (n, 16) -> min
+        ? it.kind == a_cpu { *i : n { (x + 20 + (w - 40) * (i % 16) / in_line, cy + ch + 124 + i / 16 * 40, (w - 40) / in_line - 8, 30, 9, 3) -> kit.hollow } }
+        -> soft.show
+
+        *i : shown {
+            +one = items[first + i]
+            +y = top + 16 + i * item_h
+            +row = one -> row_for
+            +most = one -> top_for
+            +is_it = first + i == picked
+            +hot = is_it or ((38, y) -> ui.is_hot)
+            +name:note[32] = one.kind == a_cpu ? "Processor" ! one.kind == a_memory ? "Memory" ! one.kind == a_gpu ? "Graphics" ! one.kind == a_disk ? (computer.disk_count == 1 ? "Disk" ! (one.at -> computer.disk).name) ! one.kind == a_net ? ((one.at -> computer.net).wireless ? "Wi-Fi" ! "Network") ! one.kind == a_battery ? "Battery" ! "Sensors"
+            +value:note[40] = most == 1000 ? (row -> computer.now) -> say.whole ! (((row -> computer.now) + (row + 1 -> computer.now)) -> say.speed)
+            ? one.kind == sensors { "\(computer.heat) °C" -> value }
+            (54, y + 9, 100, normal, hot ? front ! quiet, name) -> pen.write
+            (54, y + 32, 100, small, is_it ? canary ! quiet, value) -> pen.write
+            computer.seen -> curve.begins
+            *a : minute { (a, (row, a) -> computer.was) -> curve.put }
+            (162, y + 12, list_w - 158, 32, most -> f64, 1.0, is_it ? canary ! 0x6F7480, is_it ? 60 ! 0) -> curve.draw
+        }
+
+        // The picked one
+        +row = it -> row_for
+        +second = it -> second_for
+        +most = it -> top_for
+        +d:Disk = it.kind == a_disk ? it.at -> computer.disk ! (0 -> computer.disk)
+        +net:Net = it.kind == a_net ? it.at -> computer.net ! (0 -> computer.net)
+        +title:note[40] = it.kind == a_cpu ? "Processor" ! it.kind == a_memory ? "Memory" ! it.kind == a_gpu ? "Graphics" ! it.kind == a_disk ? "Disk" ! it.kind == a_net ? (net.wireless ? "Wi-Fi" ! "Network") ! it.kind == a_battery ? "Battery" ! "Sensors"
+        +model:note[72] = it.kind == a_cpu ? computer.processor ! it.kind == a_gpu ? computer.gpu ! it.kind == a_disk ? d.model ! it.kind == a_net ? net.name ! it.kind == a_battery ? computer.battery.model ! ""
+        (x + 22, top + 14, big, front, title) -> window.write
+        (x + w - 22, top + 22, w - 220, normal, quiet, model) -> pen.write_right
+        +a_name = it.kind == a_disk ? "Reading" ! it.kind == a_net ? "Receiving" ! it.kind == a_battery ? "Charge" ! it.kind == sensors ? "Processor, in °C" ! "In use"
+        +b_name = it.kind == a_memory ? "Swap" ! it.kind == a_gpu ? "Video" ! it.kind == a_disk ? "Writing" ! it.kind == a_net ? "Sending" ! ""
+        (x + 22, top + 56, 12, 4, 2, canary) -> window.round
+        (x + 40, top + 50, small, quiet, a_name) -> window.write
+        ? second != 999 {
+            +bx = x + 56 + ((small, a_name) -> window.width)
+            (bx, top + 56, 12, 4, 2, second_color) -> window.round
+            (bx + 18, top + 50, small, quiet, b_name) -> window.write
+        }
+        (x + w - 22, top + 50, small, quiet, it.kind == sensors ? "100 °C" ! most == 1000 ? "100%" ! (most -> say.speed)) -> window.right
+        x + 18 -> graph_x
+        cy -> graph_y
+        w - 36 -> graph_w
+        ch -> graph_h
+        (part, glides) -> graph
+
+        x + 22 -> facts_x
+        cy + ch + 16 -> facts_y
+        w - 44 -> facts_w
+        0 -> fact_i
+        ? it.kind == a_cpu { (x, cy + ch, w) -> cpu_facts }
+        ! ? it.kind == a_memory { (x, cy + ch, w) -> memory_facts }
+        ! ? it.kind == a_gpu {
+            ("In use", (gpu_row -> computer.now) -> say.whole) -> fact
+            ("Video decoding", all.decoded -> say.percent) -> fact
+            ("Video encoding", all.encoded -> say.percent) -> fact
+            ("Speed", computer.gpu_speed == 0 ? "–" ! "\(computer.gpu_speed) MHz") -> fact
+            ("Temperature", computer.gpu_heat == 0 ? "–" ! "\(computer.gpu_heat) °C") -> fact
+            ("Power", computer.gpu_power == 0 ? "–" ! "\(computer.gpu_power / 10).\(computer.gpu_power % 10) W") -> fact
+            +own = "mem_info_vram_total" -> computer.gpu_number
+            +own_used = "mem_info_vram_used" -> computer.gpu_number
+            +shared = "mem_info_gtt_total" -> computer.gpu_number
+            +shared_used = "mem_info_gtt_used" -> computer.gpu_number
+            ? own > 0 {
+                +t1:note[24] = own_used -> say.bytes
+                +t2:note[24] = own -> say.bytes
+                (x + 22, facts_y + 98, w / 2 - 34, "Its own memory", "\(t1) of \(t2)", (own_used, own) -> part_of) -> bar
+            }
+            ? shared > 0 {
+                +t1:note[24] = shared_used -> say.bytes
+                +t2:note[24] = shared -> say.bytes
+                (x + w / 2 + 12, facts_y + 98, w / 2 - 34, "Borrowed from the computer", "\(t1) of \(t2)", (shared_used, shared) -> part_of) -> bar
+            }
+        }
+        ! ? it.kind == a_disk {
+            ("Reading", (row -> computer.now) -> say.speed) -> fact
+            ("Writing", (row + 1 -> computer.now) -> say.speed) -> fact
+            ("At work", d.active -> say.whole) -> fact
+            ("Size", d.size -> say.bytes) -> fact
+            ("Read since start", d.read -> say.bytes) -> fact
+            ("Written since start", d.written -> say.bytes) -> fact
+            ("Kind", d.spins ? "Hard disk" ! "Without moving parts") -> fact
+            ("Waiting for disks", ("io" -> computer.pressure) -> hundredths) -> fact
+            *i : (computer.room_count, 3) -> min {
+                +r = i -> computer.room
+                +each = (w - 44) / 3
+                +t1:note[24] = r.free -> say.bytes
+                (x + 22 + i * each, facts_y + 104, each - 18, r.path, "\(t1) free", (r.size - r.free, r.size) -> part_of) -> bar
+            }
+        }
+        ! ? it.kind == a_net {
+            ("Receiving", (row -> computer.now) -> say.speed) -> fact
+            ("Sending", (row + 1 -> computer.now) -> say.speed) -> fact
+            ("Received", net.down_all -> say.bytes) -> fact
+            ("Sent", net.up_all -> say.bytes) -> fact
+            ("Address", net.ip.length > 0 ? net.ip ! "–") -> fact
+            ("Hardware address", net.mac) -> fact
+            ("Connected", net.up ? "Yes" ! "No") -> fact
+            ("Link", net.speed > 0 and net.speed < 1000000 ? "\(net.speed) Mbit/s" ! "–") -> fact
+        }
+        ! ? it.kind == a_battery {
+            +b = computer.battery
+            ("Charge", "\(b.percent)%") -> fact
+            ("State", b.status) -> fact
+            ("Power", b.power == 0 ? "–" ! "\((b.power -> f64) / 1000000.0:.1) W") -> fact
+            +left = b.power == 0 ? 0 ! b.status == "Charging" ? (b.full > b.now ? b.full - b.now ! 0) * 60 / b.power ! b.status == "Discharging" ? b.now * 60 / b.power ! 0
+            (b.status == "Charging" ? "Full in" ! "Lasts for", left == 0 ? "–" ! "\(left / 60) h \(left % 60) min") -> fact
+            ("Health", b.new_full == 0 ? "–" ! "\((b.full * 100 + b.new_full / 2) / b.new_full)%") -> fact
+            ("Holds", "\((b.full -> f64) / 1000000.0:.1) Wh") -> fact
+            ("When it was new", "\((b.new_full -> f64) / 1000000.0:.1) Wh") -> fact
+            ("Charged", "\(b.rounds) times") -> fact
+        }
+        ! {
+            // All of them, in three columns
+            +each = (w - 44) / 3
+            +lines = (deep - 10) / 24
+            *i : computer.sense_count {
+                ? i / 3 >= lines { leave }
+                +s = i -> computer.sense_at
+                +sx = x + 22 + i % 3 * each
+                +sy = facts_y + i / 3 * 24
+                (sx, sy, each - 90, small, quiet, s.label.length > 0 ? "\(s.chip), \(s.label)" ! s.chip) -> pen.write
+                +t:note[24] = s.kind == 1 ? "\(s.value) °C" ! s.kind == 2 ? (s.value == 0 ? "stands still" ! "\(s.value) rpm") ! s.kind == 3 ? "\(s.value / 10).\(s.value % 10) W" ! "\(s.value / 100).\(s.value % 100:02) V"
+                (sx + each - 22, sy, small, s.kind == 1 and s.value > 89 ? danger ! front, t) -> window.right
+            }
+        }
+        -> kit.labels
+    }
+    +line:note[24] = ""
+    hundredths <- n:u64 -> t:text {
+        "\(n / 100).\(n % 100:02)%" -> line
+        line -> t
+    }
+    cpu_facts <- (x:u64, y:u64, w:u64) {
+        ("Speed", "\((computer.speed -> f64) / 1000.0:.2) GHz") -> fact
+        ("Temperature", computer.heat == 0 ? "–" ! "\(computer.heat) °C") -> fact
+        ("Programs", "\(all.running), \(all.threads) threads") -> fact
+        ("Runs for", computer.awake -> say.time) -> fact
+        ("Fastest", computer.top == 0 ? "–" ! "\((computer.top -> f64) / 1000.0:.2) GHz") -> fact
+        ("Mode", computer.mode) -> fact
+        ("Cache", computer.cache_sizes) -> fact
+        ("Waiting for it", ("cpu" -> computer.pressure) -> hundredths) -> fact
+        +n = computer.cores
+        +in_line = (n, 16) -> min
+        *i : n {
+            +left = x + 20 + (w - 40) * (i % 16) / in_line
+            +cw = (w - 40) / in_line - 8
+            +cy = y + 124 + i / 16 * 40
+            +real = i -> computer.core
+            +v = (0x8000000000100 + i, (real -> f64) / 1000.0, 11.0, 0.75) -> kit.swing
+            +fill = ((v, 0.0, 1.0) -> mid) * (cw - 6 -> f64) -> u64
+            ? fill > 8 { (left + 3, cy + 3, fill, 24, 6, (0x6B5A1E, canary, real -> warmth) -> mixed) -> window.round }
+            // On the bar when it is long, next to it when it is short
+            ? v > 0.6 { (left + 12, cy + 7, small, 0x2A2000, real -> say.whole) -> window.write } ! { (left + cw - 11, cy + 7, small, front, real -> say.whole) -> window.right }
+        }
+    }
+    memory_facts <- (x:u64, y:u64, w:u64) {
+        +used = computer.memory - computer.available
+        ("In use", (used * 1024) -> say.bytes) -> fact
+        ("Available", (computer.available * 1024) -> say.bytes) -> fact
+        ("All of it", (computer.memory * 1024) -> say.bytes) -> fact
+        ("Waiting for it", ("memory" -> computer.pressure) -> hundredths) -> fact
+        ("Swapped", (computer.swapped * 1024) -> say.bytes) -> fact
+        ("All swap", (computer.swap * 1024) -> say.bytes) -> fact
+        ("Squeezed by zram", computer.squeezed == 0 ? "–" ! (computer.squeezed -> say.bytes)) -> fact
+        ("Needs only", computer.squeezed == 0 ? "–" ! (computer.squeezed_into -> say.bytes)) -> fact
+        // What it is made of, in one bar
+        +bw = w - 44
+        +bx = x + 22
+        +by = facts_y + 104
+        (bx, by, bw, 18, 9, 0x2E3138) -> window.round
+        +from = 0
+        +cache = computer.cached + computer.buffers
+        +all_is = computer.memory
+        +programs = all_is > computer.idle + cache + computer.kernel ? all_is - computer.idle - cache - computer.kernel ! 0
+        *i : 3 {
+            +much = i == 0 ? programs ! i == 1 ? computer.kernel ! cache
+            +color:u32 = i == 0 ? canary ! i == 1 ? danger ! 0x7D838F
+            +pw = bw * much / (all_is + 1)
+            ? pw > 2 { (bx + from, by, pw - 2, 18, 5, color) -> window.round }
+            from + pw -> from
+            +each = bw / 4
+            (bx + i * each, by + 32, 8, 8, 4, color) -> window.round
+            +t:note[24] = (much * 1024) -> say.bytes
+            (bx + i * each + 14, by + 28, each - 16, small, quiet, "\(i == 0 ? "Programs" ! i == 1 ? "Linux" ! "Cache")  \(t)") -> pen.write
+        }
+        +t:note[24] = (computer.idle * 1024) -> say.bytes
+        (bx + bw * 3 / 4, by + 32, 8, 8, 4, 0x3A3E47) -> window.round
+        (bx + bw * 3 / 4 + 14, by + 28, bw / 4 - 16, small, quiet, "Empty  \(t)") -> pen.write
+    }
+}

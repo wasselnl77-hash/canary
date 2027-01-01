@@ -1,0 +1,127 @@
+// A list that rolls: where its rows are, the wheel, the keys, the bar at its side, and the light that follows the mouse
+<- motion { near_to }
+<- looks { most_w, most_h, mixed, lit, edge, quiet, hole, row_h, slide_w }
+<- num { min, max }
+<- ui { Ui }
+<- window { Window, pressed, turned, key, up_key, down_key, page_up_key, page_down_key, home_key, end_key }
+
+#Roll(window:Window[most_w, most_h], ui:Ui[most_w, most_h]) {
+    +x:u64 = 0
+    +y:u64 = 0
+    +w:u64 = 0
+    +h:u64 = 0
+    +many:u64 = 0
+    // In rows: where it is now and where it wants to be
+    +now:f64 = 0
+    +goal:f64 = 0
+    +light:f64 = 0
+    +light_on:f64 = 0
+    +moves:bool = false
+
+    most_down -> t:f64 {
+        +t2 = (many -> f64) - (h -> f64) / (row_h -> f64) + 0.3
+        t2 < 0 ? 0.0 ! t2 -> t
+    }
+    begin <- (x_is:u64, y_is:u64, w_is:u64, h_is:u64, many_is:u64, dt:f64) {
+        x_is -> x
+        y_is -> y
+        w_is -> w
+        h_is -> h
+        many_is -> many
+        +e = ui.event
+        +mine = e.x >= x and e.x < x + w and e.y >= y and e.y < y + h
+        ? e.what == turned and mine { goal + (e.turn < 0 ? -3.0 ! 3.0) -> goal }
+        ? (x + w - slide_w, y, slide_w, h, 1) -> ui.spot { }
+        ? ((x + w - slide_w, y) -> ui.is_held) and e.y < 1000000 {
+            +at = e.y > y ? (e.y - y, h) -> min ! 0
+            (at -> f64) * (many -> f64) / (h -> f64) - (h / row_h -> f64) / 2 -> goal
+        }
+        goal < 0 ? 0.0 ! goal > most_down ? most_down ! goal -> goal
+        (now, goal, dt * 14) -> near_to -> now
+        now - goal < 0.01 and goal - now < 0.01 ? goal ! now -> now
+        now != goal -> moves
+        // The light glides from row to row
+        +over = row_over
+        ? over < many {
+            +to = over -> f64
+            ? light_on < 0.05 { to -> light }
+            (light, to, dt * 22) -> near_to -> light
+            (light_on, 1.0, dt * 12) -> near_to -> light_on
+            ? light - to > 0.01 or to - light > 0.01 or light_on < 0.98 { true -> moves }
+        } ! {
+            (light_on, 0.0, dt * 12) -> near_to -> light_on
+            ? light_on > 0.03 { true -> moves }
+        }
+    }
+    now_at -> f:f64 { now -> f }
+    // The light under the row below the mouse
+    paint_light <- {
+        ? light_on < 0.03 { done }
+        +p = light -> y_for
+        ? p < 1 { done }
+        (x + 6, (p -> u64) + 1, w - slide_w - 8, row_h - 3, 9, (hole, lit, (light_on * 255.0) -> u64) -> mixed) -> window.round
+    }
+    // Boxes that may start above the list
+    box <- (bx:u64, by:i64, bw:u64, bh:u64, color:u32) {
+        +from = by < (y -> i64) ? y -> i64 ! by
+        +to = by + (bh -> i64) < (y + h -> i64) ? by + (bh -> i64) ! (y + h -> i64)
+        ? to > from { (bx, from -> u64, bw, to - from -> u64, color) -> window.box }
+    }
+    // Where a row lies in the window, which can be between two rows or above it
+    y_for <- row:f64 -> p:f64 { (y -> f64) + (row - now) * (row_h -> f64) -> p }
+    sees <- row:f64 -> yes:bool {
+        +p = row -> y_for
+        // What starts above the window itself cannot be written
+        p > (y -> f64) - (row_h -> f64) and p < (y + h -> f64) -> yes
+    }
+    row_over -> i:u64 {
+        +e = ui.event
+        many -> i
+        ? e.x < x or e.x >= x + w - slide_w or e.y < y or e.y >= y + h { done }
+        +r = ((e.y - y -> f64) / (row_h -> f64) + goal) -> u64
+        r < many ? r ! many -> i
+    }
+    // The row that was pressed now, or `count` when none was
+    pressed_row -> i:u64 { ui.event.what == pressed ? row_over ! many -> i }
+    beside -> yes:bool {
+        +e = ui.event
+        e.what == pressed and e.x >= x and e.x < x + w - slide_w and e.y >= y and e.y < y + h and row_over == many -> yes
+    }
+    count -> n:u64 { many -> n }
+    // Where the keys lead to from this row, `count` when they lead nowhere
+    steer <- here:u64 -> to:u64 {
+        many -> to
+        +e = ui.event
+        ? e.what != key or many == 0 { done }
+        +none = here >= many
+        +page = h / row_h
+        +i = many
+        +top = (goal + 0.5) -> u64
+        ? e.key == down_key { none ? top ! ((here + 1, many - 1) -> min) -> i }
+        ! ? e.key == up_key { none ? top ! here > 0 ? here - 1 ! 0 -> i }
+        ! ? e.key == page_down_key { none ? top ! ((here + page, many - 1) -> min) -> i }
+        ! ? e.key == page_up_key { none ? top ! here > page ? here - page ! 0 -> i }
+        ! ? ui.is_writing { done }
+        ! ? e.key == home_key { 0 -> i }
+        ! ? e.key == end_key { many - 1 -> i }
+        ? i < many { i -> show_row }
+        i -> to
+    }
+    show_row <- i:u64 {
+        +r = i -> f64
+        +page = (h -> f64) / (row_h -> f64)
+        ? r < goal { r -> goal }
+        ? r + 1 > goal + page { r + 1.3 - page -> goal }
+    }
+    to_top <- { 0 -> goal }
+    finish <- {
+        +page = (h -> f64) / (row_h -> f64)
+        ? (many -> f64) <= page { done }
+        +knob = ((h -> f64) * page / (many -> f64) -> u64, 24) -> max
+        +part = most_down > 0 ? now / most_down ! 0.0
+        +left = x + w - slide_w
+        +held = ((left, y) -> ui.is_held) or ((left, y) -> ui.is_hot)
+        (left + 2, y + 4 + ((h - knob - 8 -> f64) * (part > 1 ? 1.0 ! part) -> u64), 7, knob, 3, held ? quiet ! edge) -> window.round
+    }
+    moving -> yes:bool { moves -> yes }
+}

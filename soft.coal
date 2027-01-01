@@ -1,0 +1,316 @@
+// One soft surface that things are pushed out of and pressed into. There are no lines, only light and shadow, and the light
+// can move: everything throws its shadow away from it. Several cores paint it together, each some rows.
+<- math { larger, smaller }
+<- motion { mid }
+<- num { min, max }
+<- window { Window }
+
+base = 0x26282D
+dark = 0x101114
+bright = 0x3B3F48
+
+// depth is how far it stands out, below zero how deep it lies.
+// Nothing of it is seen above `clip_from` or below `clip_to`.
+Shape = (x:f64, y:f64, w:f64, h:f64, r:f64, depth:f64, color:u32, clip_from:f64, clip_to:f64)
+Box = (x0:u64, y0:u64, x1:u64, y1:u64)
+
+// From 0 to 1 without a corner at either end
+smooth <- x:f64 -> y:f64 {
+    +t = x < 0 ? 0.0 ! x > 1 ? 1.0 ! x
+    t * t * (3.0 - 2.0 * t) -> y
+}
+// Colors with five more bits for each part, because soft shadows need more steps than a screen has
+wide_color <- c:u32 -> w:u64 { ((c >> 16 & 255) -> u64) << 47 | ((c >> 8 & 255) -> u64) << 26 | ((c & 255) -> u64) << 5 -> w }
+parts = 0x7ffc03ffe01fff
+// `m` of 256 parts of the second one
+mix_wide <- (a:u64, b:u64, m:u64) -> c:u64 { (a * (256 - m) + b * m) >> 8 & parts -> c }
+
+// How far a point is from the edge of a box with round corners, below zero inside
+far_from <- (px:f64, py:f64, hw:f64, hh:f64, r:f64) -> far:f64 {
+    +qx = (px < 0 ? -px ! px) - hw + r
+    +qy = (py < 0 ? -py ! py) - hh + r
+    ? qx > 0 and qy > 0 {
+        (qx * qx + qy * qy).root - r -> far
+        done
+    }
+    (qx > qy ? qx ! qy) - r -> far
+}
+
+#Sheet $core $queue:65536 {
+    +w:u64 = 0
+    +first:u64 = 0
+    +last:u64 = 0
+    +scale:f64 = 1
+    +light_x:f64 = 0
+    +light_y:f64 = 0
+    // What stays, and the same with what moves on it
+    +under:u64[..]
+    +all:u64[..]
+    // The same as the screen wants it, made again only where something has changed
+    +out:u8[..]
+    +out_all = true
+    +was:Box[64] = 0
+    +was_many:u64 = 0
+    +moving = false
+    +spots:Box[64] = 0
+    +many:u64 = 0
+
+    begin <- (wide:u64, from:u64, to:u64, by:f64, lx:f64, ly:f64) {
+        wide -> w
+        from -> first
+        to -> last
+        by -> scale
+        lx * by -> light_x
+        ly * by -> light_y
+        +n = wide * (to - from)
+        ? n != all.length {
+            n -> under.length
+            n -> all.length
+            n * 4 -> out.length
+        }
+        +c = base -> wide_color
+        *i : n { c -> under[i] }
+        false -> moving
+        true -> out_all
+    }
+    // Everything after this moves, and is gone again in the next picture
+    lift <- {
+        ? not moving {
+            true -> moving
+            0 -> many
+            0 -> was_many
+            done
+        }
+        many -> was_many
+        *k : many {
+            +b = spots[k]
+            b -> was[k]
+        }
+        0 -> many
+    }
+    // The dots a shape and its shadow can reach. Nothing when it is not in these rows.
+    reaches <- s:Shape -> b:Box {
+        +none:Box = 0
+        none -> b
+        +room = s.depth > 0 ? s.depth * scale * 3.2 + 2 ! 1.0
+        +x0 = s.x * scale - room
+        +x1 = (s.x + s.w) * scale + room + 1
+        +top = (first -> f64, s.clip_from * scale) -> larger
+        +low = (last -> f64, s.clip_to * scale) -> smaller
+        +y0 = s.y * scale - room
+        +y1 = (s.y + s.h) * scale + room + 1
+        ? y1 <= top or y0 >= low or low <= top { done }
+        (((x0, 0.0, w -> f64) -> mid) -> u64, ((y0, top, last -> f64) -> mid) -> u64, ((x1, 0.0, w -> f64) -> mid) -> u64, ((y1, top, low) -> mid) -> u64) -> b
+    }
+    // Something will move here. All of them say so before the first is painted, because they may lie on each other.
+    room_for <- s:Shape {
+        +b = s -> reaches
+        ? many == 64 or b.y1 <= b.y0 or b.x1 <= b.x0 { done }
+        b -> spots[many]
+        many + 1 -> many
+        *y : b.y0..b.y1 { *i : (y - first) * w + b.x0..(y - first) * w + b.x1 { under[i] -> all[i] } }
+    }
+    <- s:Shape {
+        +hw = s.w * scale / 2
+        +hh = s.h * scale / 2
+        +cx = s.x * scale + hw
+        +cy = s.y * scale + hh
+        +r0 = s.r * scale
+        +r = r0 > hh ? hh ! r0
+        +up = s.depth > 0
+        +deep = (up ? s.depth ! -s.depth) * scale
+        ? hw <= 0 or hh <= 0 { done }
+        // Away from the light
+        +lx = cx - light_x
+        +ly = cy - light_y
+        +long = (lx * lx + ly * ly).root + 60.0 * scale
+        +ox = lx / long
+        +oy = ly / long
+        +lean_x = ox / hw * 0.5
+        +soften = 0.5 / (deep * 1.9 + 0.5)
+        +lean_y = oy / hh * 0.5
+        +area = s -> reaches
+        ? area.y1 <= area.y0 or area.x1 <= area.x0 { done }
+        +c_dark = dark -> wide_color
+        +c_bright = bright -> wide_color
+        +c_own = s.color -> wide_color
+        +c_light = 0xFFFFFF -> wide_color
+        +reach = deep * 1.05
+        +blur = deep * 1.9 + 0.5
+        *y : area.y0..area.y1 {
+            +py = (y -> f64) + 0.5 - cy
+            +start = (y - first) * w
+            *x : area.x0..area.x1 {
+                +px = (x -> f64) + 0.5 - cx
+                +far = (px, py, hw, hh, r) -> far_from
+                +i = start + x
+                +c = moving ? all[i] ! under[i]
+                ? up {
+                    ? far > -0.5 {
+                        // One shadow away from the light, and the surface is brighter towards it
+                        +d1 = (px - ox * reach, py - oy * reach, hw, hh, r) -> far_from
+                        +d2 = (px + ox * reach, py + oy * reach, hw, hh, r) -> far_from
+                        +m1 = 1.0 - ((d1 * soften + 0.5) -> smooth)
+                        +m2 = 1.0 - ((d2 * soften + 0.5) -> smooth)
+                        ? m2 > 0.002 { (c, c_bright, (m2 * 172.0) -> u64) -> mix_wide -> c }
+                        ? m1 > 0.002 { (c, c_dark, (m1 * 215.0) -> u64) -> mix_wide -> c }
+                    }
+                    ? far < 0.5 {
+                        // A little round: brighter on the side of the light
+                        +side = px * lean_x + py * lean_y
+                        +face = side < 0 ? (c_own, c_light, (-side * 17.0) -> u64) -> mix_wide ! ((c_own, c_dark, (side * 52.0) -> u64) -> mix_wide)
+                        // And a thin edge that catches it
+                        ? far > -1.6 * scale {
+                            +e = 1.0 - (-far / (1.6 * scale))
+                            +toward = (px + ox, py + oy, hw, hh, r) -> far_from
+                            +facing = far - toward
+                            ? facing > 0 { (face, c_light, ((e < 0 ? 0.0 ! e > 1 ? 1.0 ! e) * facing * 34.0) -> u64) -> mix_wide -> face }
+                        }
+                        (c, face, far <= -0.5 ? 256 ! ((0.5 - far) * 256.0 -> u64)) -> mix_wide -> c
+                    }
+                } ! ? far < 0.5 {
+                    // Pressed in: the edge next to the light throws its shadow inside, and the other one is bright
+                    +face = c_own
+                    // Further inside is nothing of it
+                    ? far > -blur - reach {
+                        +d1 = (px - ox * reach, py - oy * reach, hw, hh, r) -> far_from
+                        +d2 = (px + ox * reach, py + oy * reach, hw, hh, r) -> far_from
+                        +m1 = (d1 * soften + 0.5) -> smooth
+                        +m2 = (d2 * soften + 0.5) -> smooth
+                        ? m2 > 0.002 { (face, c_bright, (m2 * 150.0) -> u64) -> mix_wide -> face }
+                        ? m1 > 0.002 { (face, c_dark, (m1 * 225.0) -> u64) -> mix_wide -> face }
+                    }
+                    (c, face, far <= -0.5 ? 256 ! ((0.5 - far) * 256.0 -> u64)) -> mix_wide -> c
+                }
+                ? moving { c -> all[i] } ! { c -> under[i] }
+            }
+        }
+    }
+    make <- (b:Box, still:bool) {
+        *y : b.y0..b.y1 {
+            +start = (y - first) * w
+            *x : b.x0..b.x1 {
+                +v = still ? under[start + x] ! all[start + x]
+                // A bit of noise instead of visible steps
+                +n = x * 12664745 + y * 9560333 >> 19 & 31
+                +o = (start + x) * 4
+                (v & 0x1FFF) + n >> 5 -> u8 -> out[o]
+                (v >> 21 & 0x1FFF) + n >> 5 -> u8 -> out[o + 1]
+                (v >> 42 & 0x1FFF) + n >> 5 -> u8 -> out[o + 2]
+                0 -> out[o + 3]
+            }
+        }
+    }
+    finish <- {
+        ? out_all { ((0, first, w, last), true) -> make }
+        ! { *k : was_many { (was[k], true) -> make } }
+        false -> out_all
+        *k : many { (spots[k], false) -> make }
+    }
+    row <- (x0:u64, x1:u64, y:u64) -> dots:text { out[((y - first) * w + x0) * 4..((y - first) * w + x1) * 4] -> dots }
+}
+
+// All sheets together. In every picture: `begin` says whether everything has to be built again (then the things that stay are sent
+// with `fixed`), things that move are sent with `moves`, and `show` paints it into the window.
+#Soft[wide, high](window:Window[wide, high], linux) {
+    +crew:Sheet[6]
+    +bands:u64 = 0
+    +w:u64 = 0
+    +h:u64 = 0
+    +key_was:u64 = 0
+    +new = false
+    +light_x:f64 = -300
+    +light_y:f64 = -400
+    +lit_at:u64 = 0
+    +used_x:f64 = 0
+    +used_y:f64 = 0
+    // How far everything has come out of the surface, 1 is all the way
+    +grown:f64 = 1
+    +grown_was:f64 = 0
+    +waiting:Shape[64] = 0
+    +wait_many:u64 = 0
+
+    light_to <- x:f64 { (x, 0) -> light }
+    light <- (x:f64, y:f64) {
+        x -> light_x
+        y -> light_y
+    }
+    // A bit more often than the eye can follow such small steps is enough for the light
+    grow <- much:f64 { much -> grown }
+    begin <- key:u64 -> fresh:bool {
+        ? bands == 0 {
+            +free = linux.cores > 3 ? linux.cores - 2 ! 1
+            free < 6 ? free ! 6 -> bands
+            *i : bands { Sheet() -> crew }
+        }
+        +nw = window.wide_now -> window.dots_for
+        +nh = (window.high_now -> window.row_for) - (0 -> window.row_for)
+        +dx = light_x - used_x
+        +dy = light_y - used_y
+        nw != w or nh != h or key != key_was or grown != grown_was or dx * dx + dy * dy > 150 and window.ms >= lit_at + 70 -> new
+        0 -> wait_many
+        ? new {
+            nw -> w
+            nh -> h
+            key -> key_was
+            grown -> grown_was
+            window.ms -> lit_at
+            light_x -> used_x
+            light_y -> used_y
+            *i : bands { (w, h * i / bands, h * (i + 1) / bands, window.drawn_by, used_x, used_y) ~> crew[i].begin }
+        }
+        new -> fresh
+    }
+    is_fresh -> yes:bool { new -> yes }
+    fixed <- s:Shape {
+        ? not new { done }
+        +t = s
+        s.depth * grown -> t.depth
+        *c : crew { t ~> c }
+    }
+    moves <- s:Shape {
+        ? wait_many == 64 { done }
+        +t = s
+        s.depth * grown -> t.depth
+        t -> waiting[wait_many]
+        wait_many + 1 -> wait_many
+    }
+    show <- {
+        *c : crew { ~> c.lift }
+        *i : wait_many {
+            +s = waiting[i]
+            *c : crew { s ~> c.room_for }
+        }
+        *i : wait_many {
+            +s = waiting[i]
+            *c : crew { s ~> c }
+        }
+        *c : crew { ~> c.finish }
+        <~ crew
+        (0, 0, window.wide_now, window.high_now) -> wipe
+    }
+    // Paints a part of it once more, over whatever was written there
+    wipe <- (x:u64, y:u64, wide_is:u64, high_is:u64) {
+        +up = 0 -> window.row_for
+        +x0 = x -> window.dots_for
+        +x1 = ((x + wide_is -> window.dots_for), w) -> min
+        +y0 = (y -> window.row_for) - up
+        +y1 = ((y + high_is -> window.row_for) - up, h) -> min
+        *i : bands {
+            +from = (y0, h * i / bands) -> max
+            +to = (y1, h * (i + 1) / bands) -> min
+            ? from >= to { next }
+            *y_now : from..to { (x0, up + y_now, (x0, x1, y_now) -> crew[i].row) -> window.lay }
+        }
+    }
+}
+
+test "wide colors" {
+    +a = 0xFF8001 -> wide_color
+    +b = 0x000000 -> wide_color
+    must ((a, b, 0) -> mix_wide) == a and ((a, b, 256) -> mix_wide) == 0
+    must (((a, a, 77) -> mix_wide) >> 47) == 255
+}
+test "how far" {
+    must ((0, 0, 5, 5, 2) -> far_from) == -5 and ((7, 0, 5, 5, 2) -> far_from) == 2
+}

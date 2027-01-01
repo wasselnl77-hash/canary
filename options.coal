@@ -1,0 +1,78 @@
+// What can be changed, and what the keys do
+<- kit { Kit, at_left }
+<- letters { small, normal, big }
+<- looks { Pen, most_w, most_h, front, quiet, canary, bar_h }
+<- num { min }
+<- settings { Settings }
+<- soft { Soft }
+<- ui { Ui }
+<- window { Window }
+
+// What is remembered until next time
+Wishes = (moves:bool, light:bool, dust:bool, warns:bool, page:u64)
+
+option_names = ["Movement", "The light follows the mouse", "What ends turns to dust", "Warn me"]
+option_hints = ["Graphs glide and panels rise. Without it, Canary needs even less", "Shadows fall away from wherever the mouse is", "The row of a program that has ended falls apart", "When memory runs out or the processor gets too hot"]
+key_names = ["1 to 7", "Ctrl F", "Up, down", "Enter", "Delete", "Right, left", "Esc", "Ctrl S", "Right click"]
+key_does = ["Go to a page", "Search", "Go through a list", "Details of a program", "End task", "Show or hide the parts of a program", "Close, let go", "Save the list as a file", "Everything else you can do with a program"]
+
+#Options(window:Window[most_w, most_h], pen:Pen, kit:Kit, soft:Soft[most_w, most_h], linux) {
+    +settings = Settings(linux)
+    +now:Wishes = (true, true, true, true, 0)
+    yes <- name:text -> on:bool { (settings[name] ! "yes") != "no" -> on }
+    load <- {
+        "canary" -> settings.open ! { done }
+        "movement" -> yes -> now.moves
+        "light" -> yes -> now.light
+        "dust" -> yes -> now.dust
+        "warnings" -> yes -> now.warns
+        +p = settings["page"] ! "0"
+        p.length == 1 and p[0] >= '0' and p[0] < '6' ? p[0] - '0' ! 0 -> now.page
+    }
+    save <- {
+        now.moves ? "yes" ! "no" -> settings["movement"]
+        now.light ? "yes" ! "no" -> settings["light"]
+        now.dust ? "yes" ! "no" -> settings["dust"]
+        now.warns ? "yes" ! "no" -> settings["warnings"]
+        "\(now.page)" -> settings["page"]
+        -> settings.save
+    }
+    wishes -> w:Wishes { now -> w }
+    draw <- {
+        +wide = window.wide_now
+        +high = window.high_now
+        +top = bar_h + 12
+        +h = (high - top - 24, 470) -> min
+        +w = (wide - 48 - 20) / 2
+        (24, top, w, h) -> kit.card
+        (24 + w + 20, top, w, h) -> kit.card
+        +was = now
+        *i : 4 {
+            +y = top + 64 + i * 66
+            +on = i == 0 ? now.moves ! i == 1 ? now.light ! i == 2 ? now.dust ! now.warns
+            +next_is = (24 + w - 74, y + 6, on, true) -> kit.toggle
+            ? i == 0 { next_is -> now.moves }
+            ! ? i == 1 { next_is -> now.light }
+            ! ? i == 2 { next_is -> now.dust }
+            ! { next_is -> now.warns }
+        }
+        (44, top + 368, w - 40, 38, "Overview|Programs|Hardware|Services", (now.page, 3) -> min) -> kit.choice -> now.page
+        ? now != was { -> save ! { } }
+        -> soft.show
+        (48, top + 18, normal, front, "How it behaves") -> window.write
+        *i : 4 {
+            +y = top + 64 + i * 66
+            (48, y, w - 130, normal, front, option_names[i]) -> pen.write
+            (48, y + 24, w - 130, small, quiet, option_hints[i]) -> pen.write
+        }
+        (48, top + 338, normal, front, "Starts with") -> window.write
+        (48, top + h - 36, w - 48, small, quiet, "Canary 0.2, written in Coal") -> pen.write
+        +x = 24 + w + 44
+        (x, top + 18, normal, front, "Keys") -> window.write
+        *i : key_names.length {
+            (x, top + 64 + i * 40, 110, normal, canary, key_names[i]) -> pen.write
+            (x + 116, top + 64 + i * 40, w - 150, normal, quiet, key_does[i]) -> pen.write
+        }
+        -> kit.labels
+    }
+}

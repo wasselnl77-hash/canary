@@ -1,0 +1,205 @@
+// The first page: four rings, the last minute, the cores, and who is busiest, now or at any second of that minute
+<- computer { Computer, minute, cpu_row, memory_row, disk_rows, net_rows }
+<- hand { Hand }
+<- kit { Kit, plain_key, at_left, in_middle, at_right }
+<- letters { small, normal, big }
+<- looks { Say, Pen, Curve, mixed, round_above, most_w, most_h, back, edge, front, quiet, canary, danger, hole, bar_h }
+<- motion { mid }
+<- num { min, max }
+<- processes { Processes, by_cpu, by_memory, as_apps }
+<- ring { Ring }
+<- soft { Soft, Shape, base }
+<- ui { Ui }
+<- window { Window, pressed }
+
+swings = 0x4000000000000
+
+#Overview(window:Window[most_w, most_h], ui:Ui[most_w, most_h], pen:Pen, say:Say, kit:Kit, soft:Soft[most_w, most_h], curve:Curve, computer:Computer, all:Processes, hand:Hand) {
+    +ring = Ring(window)
+    +opens:bool = false
+    +top_of_disk:u64 = 100000
+    +top_of_net:u64 = 100000
+    +ago:u64 = 0
+    +looks_back = false
+
+    fresh <- {
+        // The list on this page is the one of the programs page as well, so this page only borrows it
+        0 -> ago
+    }
+    opens_programs -> yes:bool {
+        opens -> yes
+        false -> opens
+    }
+    // Only the graph, over the rest of the last picture
+    glide <- part:f64 {
+        (graph_x, graph_y, graph_w, graph_h) -> soft.wipe
+        (part, true) -> graph
+    }
+    +graph_x:u64 = 0
+    +graph_y:u64 = 0
+    +graph_w:u64 = 0
+    +graph_h:u64 = 0
+    graph <- (part:f64, glides:bool) {
+        +cx = graph_x
+        +cy = graph_y
+        +cw = graph_w
+        +ch = graph_h
+        +e = ui.event
+        +moved = glides ? part ! 1.0
+        computer.seen -> curve.begins
+        *a : minute { (a, (memory_row, a) -> computer.was) -> curve.put }
+        (cx + 6, cy + 10, cw - 12, ch - 20, 1000, moved, 0x6F7480, 0) -> curve.draw
+        *a : minute { (a, (cpu_row, a) -> computer.was) -> curve.put }
+        (cx + 6, cy + 10, cw - 12, ch - 20, 1000, moved, canary, 74) -> curve.draw
+        false -> looks_back
+        ? e.x > cx + 6 and e.x < cx + cw - 6 and e.y > cy and e.y < cy + ch {
+            +a = ((cx + cw - 6 - e.x) * 58 / (cw - 12))
+            ? a + 1 < computer.seen {
+                a -> ago
+                true -> looks_back
+                (e.x, cy + 8, 1, ch - 16, 0x8D919B) -> window.box
+                +v = (cpu_row, a) -> computer.was
+                +py = (cy + 10 + ch - 20 -> f64) - (v -> f64) / 1000.0 * (ch - 20 -> f64)
+                (e.x -> f64, py, 4.5, canary) -> window.circle
+                (e.x -> f64, py, 2.0, hole) -> window.circle
+                +tip = e.x + 90 < cx + cw ? e.x + 10 ! e.x - 92
+                (tip, cy + 12, small, front, "\(v / 10).\(v % 10)%, \(a) s ago") -> window.write
+            }
+        }
+    }
+    draw <- (part:f64, glides:bool) {
+        +wide = window.wide_now
+        +high = window.high_now
+        +e = ui.event
+        +top = bar_h + 12
+        +card_w = (wide - 48 - 60) / 4
+        +card_h = 184
+        +ring_r = card_w < 260 ? 58 ! 72
+        +low = top + card_h + 24
+        +left_w = (wide - 48 - 24) * 63 / 100
+        +right_x = 24 + left_w + 24
+        +right_w = wide - 24 - right_x
+        +cores_h = 122
+        +cores_y = high - 24 - cores_h
+        +curve_h = cores_y - 24 - low
+        +list_h = high - 24 - low
+        *i : 4 {
+            +x = 24 + i * (card_w + 20)
+            (x, top, card_w, card_h) -> kit.card
+            (x + 18 + ring_r, top + card_h / 2, ring_r) -> kit.disc
+        }
+        (24, low, left_w, curve_h) -> kit.card
+        (38, low + 44, left_w - 28, curve_h - 58) -> kit.well
+        (24, cores_y, left_w, cores_h) -> kit.card
+        +n = (computer.cores, 32) -> min
+        +core_w = (left_w - 32) / n
+        *i : n { (40 + i * core_w + 4, cores_y + 18, core_w - 8, cores_h - 54, 9, 3.5) -> kit.hollow }
+        *i : n {
+            +x = 40 + i * core_w + 8
+            +h = cores_h - 62
+            +v = (swings + 100 + i, ((i -> computer.core) -> f64) / 1000.0, 11.0, 0.7) -> kit.swing
+            +fill = ((v, 0.0, 1.0) -> mid) * (h - 8 -> f64) + 8.0
+            (x -> f64, (cores_y + 22 + h -> f64) - fill, core_w - 16 -> f64, fill, 6, 1.6, (canary, danger, v > 0.85 ? ((((v - 0.85) * 6.6, 0.0, 1.0) -> mid) * 255.0 -> u64) ! 0) -> mixed, 0, 100000) -> soft.moves
+        }
+        (right_x, low, right_w, list_h) -> kit.card
+        (right_x + 14, low + 44, right_w - 28, list_h - 58) -> kit.well
+        -> soft.show
+
+        // The rings
+        +read = 0
+        +written = 0
+        +busy = 0
+        *i : computer.disk_count {
+            read + (disk_rows + i * 2 -> computer.now) -> read
+            written + (disk_rows + i * 2 + 1 -> computer.now) -> written
+            ((i -> computer.disk).active, busy) -> max -> busy
+        }
+        +down = 0
+        +up = 0
+        +most = 0
+        *i : computer.net_count {
+            down + (net_rows + i * 2 -> computer.now) -> down
+            up + (net_rows + i * 2 + 1 -> computer.now) -> up
+            most + (net_rows + i * 2 -> computer.highest) + (net_rows + i * 2 + 1 -> computer.highest) -> most
+        }
+        +net_top = most -> round_above
+        +cpu = cpu_row -> computer.now
+        +memory = memory_row -> computer.now
+        *i : 4 {
+            +x = 24 + i * (card_w + 20)
+            +real = i == 0 ? cpu ! i == 1 ? memory ! i == 2 ? busy ! (down + up) * 1000 / net_top
+            +v = (swings + i, (real -> f64) / 1000.0, 7.0, 0.55) -> kit.swing
+            +hot = i < 2 and real > 900
+            (x + 18 + ring_r -> f64, top + card_h / 2 -> f64, ring_r - 15 -> f64, 9, v, hot ? danger ! canary) -> ring
+            +t:note[40] = i == 3 ? (down + up) -> say.speed ! ((((v, 0.0, 1.0) -> mid) * 1000.0 -> u64) -> say.whole)
+            (x + ring_r - 32, 100, top + card_h / 2 - (i < 3 ? 15 ! ring_r < 72 ? 8 ! 10), i < 3 ? big ! ring_r < 72 ? small ! normal, front, t) -> window.middle
+            +tx = x + ring_r * 2 + 32
+            +tw = card_w - ring_r * 2 - 40
+            (tx, top + 48, tw, normal, front, i == 0 ? "Processor" ! i == 1 ? "Memory" ! i == 2 ? "Disk" ! "Network") -> pen.write
+            +one:note[40] = i == 0 ? (computer.heat == 0 ? "" ! "\(computer.heat) °C") ! i == 1 ? ((computer.memory - computer.available) * 1024) -> say.bytes ! i == 2 ? read -> say.speed ! (down -> say.speed)
+            +two:note[40] = i == 0 ? "\((computer.speed -> f64) / 1000.0:.2) GHz" ! i == 1 ? (computer.memory * 1024) -> say.bytes ! i == 2 ? written -> say.speed ! (up -> say.speed)
+            (tx, top + 78, tw, small, canary, i < 2 ? one ! "↓ \(one)") -> pen.write
+            (tx, top + 98, tw, small, quiet, i == 0 ? two ! i == 1 ? "of \(two)" ! "↑ \(two)") -> pen.write
+        }
+
+        // The last minute
+        38 -> graph_x
+        low + 44 -> graph_y
+        left_w - 28 -> graph_w
+        curve_h - 58 -> graph_h
+        (44, low + 15, normal, front, "Last minute") -> window.write
+        +label_x = 24 + left_w - 20
+        (label_x, low + 17, small, quiet, "Memory") -> window.right
+        (label_x - 74, low + 20, 12, 4, 0x6F7480) -> window.box
+        (label_x - 96, low + 17, small, quiet, "Processor") -> window.right
+        (label_x - 180, low + 20, 12, 4, canary) -> window.box
+        (part, glides) -> graph
+        *i : n { (40 + i * core_w, core_w, cores_y + cores_h - 29, small, quiet, "\(i + 1)") -> window.middle }
+
+        // Who it is, or was
+        +list_x = right_x + 14
+        +list_w = right_w - 28
+        +list_y = low + 44
+        (right_x + 20, low + 15, normal, front, looks_back ? "\(ago) seconds ago" ! "Busiest now") -> window.write
+        ? not looks_back { (right_x + right_w - 20, low + 17, small, quiet, "\(all.running) running") -> window.right }
+        +rows = ((list_h - 76) / 40, 12) -> min
+        ? looks_back { (ago, by_cpu) -> all.accuse }
+        +most_cpu = 1
+        *i : rows {
+            +name:note[40] = ""
+            +cpu_is = 0
+            +id = 0
+            ? looks_back {
+                ? i >= 5 { leave }
+                +slot = i -> all.blame
+                ? slot >= 4096 { leave }
+                slot -> all.slot_called -> name
+                (slot, ago) -> all.cpu_ago -> cpu_is
+            } ! {
+                ? i >= all.count { leave }
+                +l = i -> all.row
+                +p = all[i]
+                l.many > 1 ? "\(p.name) (\(l.many))" ! p.name -> name
+                l.cpu -> cpu_is
+                p.id -> id
+            }
+            ? i == 0 { (cpu_is, 20) -> max -> most_cpu }
+            +y = list_y + 10 + i * 40
+            +over = not looks_back and e.x >= list_x and e.x < list_x + list_w and e.y >= y and e.y < y + 40
+            ? over {
+                (list_x + 6, y, list_w - 12, 40, 10, 0x2A2D33) -> window.round
+                ? e.what == pressed {
+                    (all[i], (i -> all.row).many > 1) -> hand.take
+                    true -> opens
+                }
+            }
+            (list_x + 16, y + 6, list_w - 110, normal, front, name) -> pen.write
+            (list_x + list_w - 16, y + 6, normal, canary, cpu_is -> say.percent) -> window.right
+            +v = (swings + 200 + i, (cpu_is -> f64) / (most_cpu -> f64), 10.0, 0.75) -> kit.swing
+            +bar = ((v, 0.0, 1.0) -> mid) * (list_w - 32 -> f64) -> u64
+            (list_x + 16, y + 30, list_w - 32, 3, 1, 0x2E3138) -> window.round
+            ? bar > 2 { (list_x + 16, y + 30, bar, 3, 1, canary) -> window.round }
+        }
+        -> kit.labels
+    }
+}

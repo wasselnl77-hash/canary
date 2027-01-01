@@ -1,0 +1,503 @@
+// The page with everything that runs, and the part that slides in with everything about one of them
+<- computer { Computer, minute, part_of, cpu_row, memory_row, gpu_row }
+<- dust { Dust }
+<- hand { Hand, ask_to_end, force_to_end, pause_it, go_on, end_family, nothing_to_do }
+<- io { Out }
+<- kit { Kit, plain_key, bright_key, at_left, in_middle, at_right }
+<- letters { small, normal, big }
+<- looks { Say, Pen, Curve, mixed, warmth, round_above, most_w, most_h, back, lit, edge, front, quiet, canary, danger, hole, bar_h, head_h, row_h, foot_h, slide_w }
+<- motion { near_to, mid }
+<- num { min, max }
+<- os { Folder }
+<- processes { Processes, Process, Line, by_name, by_number, by_user, by_cpu, by_memory, by_disk, by_gpu, as_apps, as_tree }
+<- reading { Peek, value_of, cut }
+<- roll { Roll }
+<- soft { Soft, Shape, base }
+<- text { starts }
+<- time { Date, Zone }
+<- ui { Ui }
+<- window { Window, pressed, key, esc_key, enter_key, delete_key, left_key, right_key }
+
+columns = 7
+widths = [0, 78, 104, 78, 94, 94, 78]
+column_names = ["Name", "PID", "User", "CPU", "Memory", "Disk", "GPU"]
+orders = [by_name, by_number, by_user, by_cpu, by_memory, by_disk, by_gpu]
+panel_w = 344
+most_files = 64
+chosen_is = 0x2F333B
+
+#Programs(window:Window[most_w, most_h], ui:Ui[most_w, most_h], pen:Pen, say:Say, kit:Kit, soft:Soft[most_w, most_h], all:Processes, computer:Computer, peek:Peek, hand:Hand, dust:Dust[most_w, most_h], curve:Curve, linux) {
+    +roll = Roll(window, ui)
+    +sorted_by:u64 = 3
+    +down = true
+    +as:u64 = as_apps
+    +opened:note[32] = ""
+    +words_are:note[64] = ""
+    +lively = true
+    +first_time = true
+    +frame:u64 = 2
+
+    // For every slot: where its row is shown, in which picture it was shown the last time, and its warm boxes
+    +row_at:f64[4096] = 0
+    +row_seen:u64[4096] = 0
+    +warm:f64[16384] = 0
+    +born:f64[4096] = 0
+    // What was shown in the last picture, to see what has gone
+    +old_id:u64[128] = 0
+    +old_start:u64[128] = 0
+    +old_y:u64[128] = 0
+    +old_many:u64 = 0
+    +old_right:u64 = 0
+
+    +panel:f64 = 0
+    +panel_open = false
+    +last_click:u64 = 0
+    +last_row:u64 = 0
+    +info_for:u64 = 0
+    +info_at:u64 = 0
+    +files = Folder(linux)
+    +file_names:note[120][most_files] = ""
+    +file_many:u64 = 0
+    +all_files:u64 = 0
+    +sockets:u64 = 0
+    +swapped:u64 = 0
+    +switches:u64 = 0
+    +mask:u64 = 0
+    +folder_is:note[200] = ""
+    +program_is:note[200] = ""
+    +parent_is:note[48] = ""
+
+    sort <- {
+        (orders[sorted_by], down, words_are, as, opened) -> all.arrange
+    }
+    search <- text { ? text != words_are {
+        text -> words_are
+        -> roll.to_top
+        -> sort
+    } }
+    show_as <- n:u64 { ? n != as {
+        n -> as
+        -> hand.let_go
+        -> roll.to_top
+        -> sort
+    } }
+    shown_as -> n:u64 { as -> n }
+    // Everything was read again, and the window still shows how it was
+    fresh <- dusty:bool {
+        ? dusty { *i : old_many {
+            ? old_y[i] >= list_top and not ((old_id[i], old_start[i]) -> all.lives) { (34, old_y[i], old_right > 34 ? old_right - 34 ! 0, row_h, hole, 260.0) -> dust.crumble }
+        } }
+        0 -> old_many
+        -> sort
+        ? panel_open and hand.holds and window.ms > info_at + 1900 { -> learn }
+    }
+    // What only one of them can be asked, because it takes a while
+    learn <- {
+        +id = hand.number
+        id -> info_for
+        window.ms -> info_at
+        0 -> file_many
+        0 -> all_files
+        0 -> sockets
+        ("/proc/\(id)/cwd" -> peek.leads, 200) -> cut -> folder_is
+        ("/proc/\(id)/exe" -> peek.leads, 200) -> cut -> program_is
+        +status = "/proc/\(id)/status" -> peek.read
+        (status, "VmSwap:") -> value_of -> swapped
+        ((status, "voluntary_ctxt_switches:") -> value_of) + ((status, "nonvoluntary_ctxt_switches:") -> value_of) -> switches
+        id -> all.cores_of -> mask
+        "" -> parent_is
+        +p = hand.now ! { done }
+        +up = p.parent -> all.by_id ! { done }
+        "\(up.name), \(up.id)" -> parent_is
+        "/proc/\(id)/fd" -> files.open ! { done }
+        * files.next {
+            all_files + 1 -> all_files
+            +to = "/proc/\(id)/fd/\(files.name)" -> peek.leads
+            ? (to, "socket:") -> starts { sockets + 1 -> sockets }
+            ? file_many == most_files or not ((to, "/") -> starts) or ((to, "/dev/") -> starts) or ((to, "/memfd") -> starts) { next }
+            (to, 120) -> cut -> file_names[file_many]
+            file_many + 1 -> file_many
+        }
+    }
+    open_details <- {
+        true -> panel_open
+        -> learn
+    }
+    close_details <- { false -> panel_open }
+
+    save_list <- {
+        +date = Date()
+        +zone = Zone(linux)
+        (linux.clock.unix -> i64) -> zone.local -> date
+        +clock:note[12] = date.clock
+        +path:note[300] = "\(linux.env["HOME"] ! "/tmp")/canary-\(date.date)-\(clock[0..2])\(clock[3..5])\(clock[6..8]).csv"
+        +file = Out(linux @ path)
+        *i : all.running + 1 { i -> all.as_csv ~> file }
+        <~ file
+        "Saved as \(path)" -> hand.tell
+    }
+    flip_details <- { ? panel_open { -> close_details } ! ? hand.holds { -> open_details } }
+    flip_parts <- i:u64 {
+        +p = all[i]
+        ? opened == p.name { "" -> opened } ! { p.name -> opened }
+        -> sort
+    }
+    // Somebody else wants to show a program
+    show <- (id:u64) {
+        +p = id -> all.by_id ! { done }
+        ? as != 1 {
+            1 -> as
+            -> sort
+        }
+        (p, false) -> hand.take
+        +i = (p.id, p.start, false, p.name) -> all.place ! { done }
+        i -> roll.show_row
+        -> open_details
+    }
+
+    draw <- (dt:f64, part:f64, glides:bool) -> wish:u64 {
+        nothing_to_do -> wish
+        false -> lively
+        frame + 1 -> frame
+        +wide = window.wide_now
+        +high = window.high_now
+        +e = ui.event
+        (panel, panel_open and hand.holds ? 1.0 ! 0.0, dt * 9) -> near_to -> panel
+        ? panel < 0.002 { 0.0 -> panel }
+        ? panel > 0.998 { 1.0 -> panel }
+        ? panel > 0 and panel < 1 { true -> lively }
+        +right = wide - 24 - (panel * (panel_w + 20 -> f64) -> u64)
+        +top = bar_h + 10
+        +bottom = high - foot_h - 14
+
+        // Where the columns start: the name takes what the others leave
+        +lefts:u64[8] = 0
+        +x = right - 14 - slide_w
+        x -> lefts[columns]
+        // The user goes first when there is little room
+        +tight = right < 920
+        *i : columns - 1 {
+            +k = columns - 1 - i
+            x - (tight and k == 2 ? 0 ! widths[k]) -> x
+            x -> lefts[k]
+        }
+        34 -> lefts[0]
+        +head_y = top + 54
+        +list_y = head_y + head_h
+        +list_h = bottom - 14 - list_y
+        list_y -> list_top
+        // The card, and the well the rows lie in
+        (24, top, right - 24, bottom - top) -> kit.card
+        (34, list_y, right - 44, list_h) -> kit.well
+        ((38, top + 12, 400, 34, "Apps|Everything|Mine|Tree", as) -> kit.choice) -> show_as
+        ? (right - 14 - 104, top + 12, 104, 34, "Save list", plain_key) -> kit.key { -> save_list ! why { "It could not be saved: \(why)" -> hand.tell } }
+
+        *i : columns {
+            +w = lefts[i + 1] - lefts[i]
+            ? w == 0 { next }
+            ? (lefts[i], head_y, w, head_h - 1, 4) -> ui.spot {
+                ? sorted_by == i { not down -> down } ! {
+                    i -> sorted_by
+                    // Numbers are interesting from the top, names from the start
+                    i >= 3 -> down
+                }
+                -> roll.to_top
+                -> sort
+            }
+        }
+        +many = all.count
+        (34, list_y, right - 44, list_h, many, dt) -> roll.begin
+
+        // Mouse and keys
+        +here = hand.holds ? ((hand.number, hand.began, hand.whole, hand.name) -> all.place ! many) ! many
+        +to = here -> roll.steer
+        +hit = roll.pressed_row
+        ? hit < many { hit -> to }
+        ? roll.beside { -> hand.let_go }
+        ? to < many {
+            (all[to], (to -> all.row).many > 1) -> hand.take
+            ? panel_open { -> learn }
+        }
+        ? hit < many and e.button == 1 {
+            +twice = window.ms - last_click < 380 and last_row == hit
+            window.ms -> last_click
+            hit -> last_row
+            // The little arrow opens the parts of a program, and so does a double click
+            ? (hit -> all.row).many > 1 and (e.x < 62 or twice) { hit -> flip_parts } ! ? twice { -> flip_details }
+        }
+        ? e.what == key and not ui.is_writing and here < many {
+            ? e.key == delete_key { ask_to_end -> wish }
+            ? e.key == enter_key { -> flip_details }
+            ? e.key == esc_key { ? panel_open { -> close_details } ! { -> hand.let_go } }
+            ? (e.key == right_key or e.key == left_key) and (here -> all.row).many > 1 and (opened == hand.name) == (e.key == left_key) { here -> flip_parts }
+        }
+
+        // The rows glide to where they belong
+        +now_many = all.count
+        +chosen_at = -1.0
+        *i : now_many {
+            +l = i -> all.row
+            +p = all[i]
+            +slot = p.slot
+            // The sum of a program and its first part share a slot, but never the place: the parts stand still
+            +part_row = l.deep > 0 and as == as_apps
+            +goal = i -> f64
+            +at = goal
+            ? not part_row {
+                ? row_seen[slot] + 1 < frame {
+                    // Not shown until now
+                    goal + (first_time ? 5.0 + goal * 0.3 ! 0.0) -> row_at[slot]
+                    first_time ? 1.0 ! 0.0 -> born[slot]
+                    l.cpu -> f64 -> warm[slot * 4]
+                    l.memory -> f64 -> warm[slot * 4 + 1]
+                    l.disk -> f64 -> warm[slot * 4 + 2]
+                    l.gpu -> f64 -> warm[slot * 4 + 3]
+                }
+                frame -> row_seen[slot]
+                (row_at[slot], goal, dt * 13) -> near_to -> row_at[slot]
+                +rest = goal - row_at[slot]
+                ? rest < 0.025 and rest > -0.025 { goal -> row_at[slot] } ! ? i < (roll.now_at -> u64) + 60 { true -> lively }
+                row_at[slot] -> at
+                (born[slot], 1.0, dt * 4) -> near_to -> born[slot]
+            }
+            at -> places[i]
+            +mine = hand.holds and (l.many > 1) == hand.whole and (hand.whole ? p.name == hand.name ! p.id == hand.number and p.start == hand.began)
+            ? mine { at -> chosen_at }
+        }
+        ? chosen_at >= 0 and (chosen_at -> roll.sees) {
+            (40, (chosen_at -> roll.y_for) + 1, lefts[columns] - 42 -> f64, row_h - 3 -> f64, 9, 3, chosen_is, list_y -> f64, list_y + list_h -> f64) -> soft.moves
+        }
+        +details_x = right + 20
+        ? panel > 0 { (details_x, top, panel_w, bottom - top, part, glides) -> details_shapes }
+        // The foot stands on the surface itself
+        -> hand.foot -> wish_foot
+        ? wish_foot != nothing_to_do { wish_foot -> wish }
+        ? hand.opens_details { -> flip_details }
+        -> soft.show
+
+        -> roll.paint_light
+        *i : now_many {
+            +at = places[i]
+            ? not (at -> roll.sees) { next }
+            +l = i -> all.row
+            +p = all[i]
+            +slot = p.slot
+            +part_row = l.deep > 0 and as == as_apps
+            +y = at -> roll.y_for -> u64
+            +mine = at == chosen_at
+            +under:u32 = mine ? chosen_is ! hole
+            +shift = 0
+            ? not part_row and born[slot] < 0.97 {
+                // New ones light up and come in from the left
+                true -> lively
+                (40, y + 1, lefts[columns] - 42, row_h - 3, 9, (under, canary, ((1.0 - born[slot]) * 120.0) -> u64) -> mixed) -> window.round
+                (1.0 - born[slot]) * 40.0 -> u64 -> shift
+            }
+            +stopped = p.state == 'T'
+            +inset = 46 + shift + (as == as_apps ? 18 + l.deep * 18 ! (l.deep < 12 ? l.deep ! 12) * 16)
+            ? l.many > 1 {
+                // An arrow that points down when its parts are shown
+                +ax = 52.0
+                +ay = (y + 14) -> f64
+                ? opened == p.name {
+                    (ax - 4, ay - 2, ax, ay + 2, 1.6, quiet) -> window.line
+                    (ax, ay + 2, ax + 4, ay - 2, 1.6, quiet) -> window.line
+                } ! {
+                    (ax - 2, ay - 4, ax + 2, ay, 1.6, quiet) -> window.line
+                    (ax + 2, ay, ax - 2, ay + 4, 1.6, quiet) -> window.line
+                }
+            }
+            ? as == as_tree and l.deep > 0 {
+                (inset - 11, y, 1, 15, edge) -> window.box
+                (inset - 11, y + 15, 8, 1, edge) -> window.box
+            }
+            +grows = l.many == 1 and (slot -> all.grows)
+            +note_is:note[24] = stopped ? "paused" ! grows ? "↑ growing" ! l.many > 1 ? "\(l.many)" ! ""
+            +note_w = note_is.length > 0 ? ((small, note_is) -> window.width) + 14 ! 0
+            (inset, y + 5, lefts[1] - inset - 8 - note_w, normal, p.kernel or stopped ? quiet ! front, p.name) -> pen.write
+            ? note_w > 0 { (lefts[1] - 8, y + 7, small, grows ? canary ! quiet, note_is) -> window.right }
+            ? l.many == 1 { (lefts[1] + 12, y + 7, small, quiet, "\(p.id)") -> window.write }
+            ? not tight { (lefts[2] + 12, y + 7, widths[2] - 16, small, quiet, p.user -> all.user_name) -> pen.write }
+            *k : 4 {
+                +left = lefts[3 + k]
+                +w = lefts[4 + k] - left
+                +real = k == 0 ? l.cpu ! k == 1 ? l.memory ! k == 2 ? l.disk ! l.gpu
+                +value = real
+                ? not part_row {
+                    (warm[slot * 4 + k], real -> f64, dt * 12) -> near_to -> warm[slot * 4 + k]
+                    warm[slot * 4 + k] + 0.5 -> u64 -> value
+                    // The last bit is not worth another picture
+                    +d = value > real ? value - real ! real - value
+                    ? d > real / 30 + 2 { true -> lively }
+                }
+                +much = k == 1 ? (value, computer.memory) -> part_of ! k == 2 ? value / 20_000 ! value
+                +heat = much -> warmth
+                ? heat > 24 { (left + 3, y + 3, w - 5, row_h - 7, 8, (under, canary, heat) -> mixed) -> window.round }
+                +shown:note[40] = k == 1 ? (value * 1024) -> say.bytes ! k == 2 ? value -> say.speed ! (value -> say.percent)
+                ? k == 1 and p.kernel or k >= 2 and not p.readable { "–" -> shown }
+                (left + w - 10, y + 7, small, heat > 120 ? 0x2A2000 ! much == 0 ? quiet ! front, shown) -> window.right
+            }
+            ? old_many < 128 and l.many == 1 and y + row_h < list_y + list_h {
+                p.id -> old_id[old_many]
+                p.start -> old_start[old_many]
+                y -> old_y[old_many]
+                old_many + 1 -> old_many
+            }
+        }
+        lefts[columns] -> old_right
+        false -> first_time
+        ? many == 0 { (34, right - 44, list_y + 40, normal, quiet, "Nothing here is called like that") -> window.middle }
+        -> roll.finish
+        ? roll.moving or kit.moving { true -> lively }
+
+        // The surface covers what rolls out above and below
+        (24, top, right - 24, list_y - top) -> soft.wipe
+        (24, list_y + list_h, right - 24, high - list_y - list_h) -> soft.wipe
+        *i : columns {
+            +w = lefts[i + 1] - lefts[i]
+            ? w == 0 { next }
+            +total:note[40] = i == 0 ? "\(all.running) running" ! i < 3 ? "" ! i == 3 ? (cpu_row -> computer.now) -> say.whole ! i == 4 ? (memory_row -> computer.now) -> say.whole ! i == 5 ? computer.disks_now -> say.speed ! ((gpu_row -> computer.now) -> say.whole)
+            +color:u32 = i == sorted_by or ((lefts[i], head_y) -> ui.is_hot) ? front ! quiet
+            ? i < 3 {
+                (lefts[i] + 12, head_y + 24, w - 12, small, color, column_names[i]) -> pen.write
+                (lefts[i] + 12, head_y + 2, w - 12, normal, front, total) -> pen.write
+            } ! {
+                (lefts[i] + w - 10, head_y + 24, w, small, color, column_names[i]) -> pen.write_right
+                (lefts[i] + w - 10, head_y + 2, w, normal, front, total) -> pen.write_right
+            }
+        }
+        // The line under the column that sorts glides, too
+        (mark_x, lefts[sorted_by] -> f64, dt * 14) -> near_to -> mark_x
+        (mark_w, (lefts[sorted_by + 1] - lefts[sorted_by]) -> f64, dt * 14) -> near_to -> mark_w
+        (mark_x -> u64) + 10 -> x
+        ? mark_w > 24 { (x, list_y - 6, (mark_w -> u64) - 20, 3, 1, canary) -> window.round }
+        +off = mark_x - (lefts[sorted_by] -> f64)
+        ? off > 1 or off < -1 { true -> lively }
+
+        -> hand.foot_text
+        ? panel > 0 { (details_x, top, panel_w, bottom - top, part, glides) -> details_text }
+        -> kit.labels
+
+        // What the right button offers
+        +paused = false
+        ? hand.holds {
+            +p = hand.now ! hand.nobody
+            p.state == 'T' -> paused
+        }
+        +taken = (34, list_y, lefts[columns] - 34, list_h, paused ? "End task|Force to end|End it and its children|-|Go on|Details|-|Copy PID|Copy command" ! "End task|Force to end|End it and its children|-|Pause|Details|-|Copy PID|Copy command") -> ui.menu
+        ? hand.holds {
+            ? taken == 1 { ask_to_end -> wish }
+            ? taken == 2 { force_to_end -> wish }
+            ? taken == 3 { end_family -> wish }
+            ? taken == 5 { (paused ? go_on ! pause_it) -> wish }
+            ? taken == 6 { -> open_details }
+            ? taken == 8 { "\(hand.number)" -> window.copy }
+            ? taken == 9 { hand.command -> window.copy }
+        }
+    }
+    +wish_foot:u64 = 0
+    +places:f64[8192] = 0
+    +mark_x:f64 = 0
+    +mark_w:f64 = 0
+    +list_top:u64 = 0
+    moving -> yes:bool { lively -> yes }
+    // How far the details have slid in, 1000 is all the way
+    slid -> n:u64 { (panel * 900.0 -> u64) -> n }
+
+    // Everything about one of them
+    details_shapes <- (x:u64, y:u64, w:u64, h:u64, part:f64, glides:bool) {
+        (x, y, w, h) -> kit.card
+        (x + 16, y + 74, w - 32, 62) -> kit.well
+        (x + 16, y + 146, w - 32, 62) -> kit.well
+        ? (x + w - 50, y + 14, 34, 34, "×", plain_key) -> kit.key { -> close_details }
+        ? not hand.holds { done }
+        +p = hand.now ! { done }
+        +level = p.nice > 4 ? 0 ! p.nice < -2 ? 2 ! 1
+        +now_level = (x + 16, y + 240, w - 32, 34, "Low|Normal|High", level) -> kit.choice
+        ? now_level != level {
+            +good = true
+            (p.id, p.start, now_level == 0 ? 10 ! now_level == 1 ? 0 ! -5) -> all.make_nice ! why {
+                "\(p.name): \(why)" -> hand.tell
+                false -> good
+            }
+            ? good { "\(p.name) has \(now_level == 0 ? "low" ! now_level == 1 ? "normal" ! "high") priority now" -> hand.tell }
+        }
+        // The cores it may use, as small keys
+        +n = (computer.cores, 16) -> min
+        +each = (w - 32 + 6) / n
+        *i : n {
+            +on = mask >> i & 1 == 1
+            ? (x + 16 + i * each, y + 308, each - 6, 30, "\(i + 1)", on ? bright_key ! plain_key) -> kit.key {
+                +want = mask ^ 1 << i
+                +good = true
+                (p.id, p.start, want) -> all.put_on ! why {
+                    "\(p.name): \(why)" -> hand.tell
+                    false -> good
+                }
+                ? good { want -> mask }
+            }
+        }
+    }
+    row_of <- (x:u64, y:u64, w:u64, name:text, value:text) {
+        (x, y, 92, small, quiet, name) -> pen.write
+        (x + w, y, w - 96, small, front, value) -> pen.write_right
+    }
+    // Only the two graphs, over the rest of the last picture
+    glide <- part:f64 {
+        ? not hand.holds { done }
+        (graph_x, graph_y, graph_w, 134) -> soft.wipe
+        (part, true) -> graph
+    }
+    +graph_x:u64 = 0
+    +graph_y:u64 = 0
+    +graph_w:u64 = 0
+    graph <- (part:f64, glides:bool) {
+        +p = hand.now ! { done }
+        +moved = glides ? part ! 1.0
+        +top_cpu = 100
+        +top_memory = 1024
+        +known = 0
+        *a : minute {
+            ((p.slot, a) -> all.cpu_ago, top_cpu) -> max -> top_cpu
+            ((p.slot, a) -> all.memory_ago, top_memory) -> max -> top_memory
+            ? ((p.slot, a) -> all.memory_ago) > 0 { a + 1 -> known }
+        }
+        known -> curve.begins
+        *a : minute { (a, (p.slot, a) -> all.cpu_ago) -> curve.put }
+        (graph_x + 4, graph_y + 6, graph_w - 8, 50, (top_cpu -> f64) * 1.6, moved, canary, 74) -> curve.draw
+        *a : minute { (a, (p.slot, a) -> all.memory_ago) -> curve.put }
+        (graph_x + 4, graph_y + 78, graph_w - 8, 50, (top_memory -> f64) * 1.7, moved, 0xB9BDC7, 50) -> curve.draw
+        (graph_x + 8, graph_y + 6, small, front, "CPU \(p.cpu -> say.percent)") -> window.write
+        (graph_x + 8, graph_y + 78, small, front, "Memory \((p.memory * 1024) -> say.bytes)") -> window.write
+    }
+    details_text <- (x:u64, y:u64, w:u64, h:u64, part:f64, glides:bool) {
+        ? not hand.holds { done }
+        +p = hand.now ! { done }
+        +in_x = x + 20
+        +in_w = w - 40
+        (in_x, y + 16, in_w - 50, normal, front, p.name) -> pen.write
+        (in_x, y + 40, in_w - 50, small, quiet, hand.whole ? "the biggest of \(hand.name -> all.named)" ! p.state == 'T' ? "paused" ! p.state == 'R' ? "working" ! p.state == 'D' ? "waiting for a disk" ! p.state == 'Z' ? "ended, but still listed" ! "waiting for something to do") -> pen.write
+        x + 16 -> graph_x
+        y + 74 -> graph_y
+        w - 32 -> graph_w
+        (part, glides) -> graph
+        (in_x, y + 218, small, quiet, "Priority") -> window.write
+        (in_x, y + 286, small, quiet, "Cores it may use") -> window.write
+        +ry = y + 352
+        +age = computer.awake > p.start / 100 ? computer.awake - p.start / 100 ! 0
+        +rows = h > 370 ? (h - 362) / 21 ! 0
+        *i : (rows, 12) -> min {
+            +yy = ry + i * 21
+            ? i == 0 { (in_x, yy, in_w, "Runs since", age -> say.time) -> row_of }
+            ? i == 1 { (in_x, yy, in_w, "Started by", parent_is) -> row_of }
+            ? i == 2 { (in_x, yy, in_w, "Threads", "\(p.threads)") -> row_of }
+            ? i == 3 { (in_x, yy, in_w, "Open files", p.readable ? "\(all_files), \(sockets) connection\(sockets == 1 ? "" ! "s")" ! "–") -> row_of }
+            ? i == 4 { (in_x, yy, in_w, "In swap", (swapped * 1024) -> say.bytes) -> row_of }
+            ? i == 5 { (in_x, yy, in_w, "Disk, in all", p.readable ? p.moved -> say.bytes ! "–") -> row_of }
+            ? i == 6 { (in_x, yy, in_w, "GPU", p.readable ? p.gpu -> say.percent ! "–") -> row_of }
+            ? i == 7 { (in_x, yy, in_w, "Program", program_is) -> row_of }
+            ? i == 8 { (in_x, yy, in_w, "Works in", folder_is) -> row_of }
+            ? i >= 9 and i - 9 < file_many { (in_x, yy, in_w, i == 9 ? "Has open" ! "", file_names[i - 9]) -> row_of }
+        }
+    }
+}

@@ -1,0 +1,295 @@
+// What systemd keeps running: the list, what each one takes, its last words, and starting and stopping.
+// systemctl does the work, and asks for a password by itself where one is needed. Nothing here waits for it.
+<- data { List }
+<- reading { Peek, line_end, cut, value_of, word_of }
+<- run { Run }
+<- text { starts, ends, trim, word, after_word, find, contains }
+<- processes { letters_at, holds, flip, Key }
+
+list_words = ["list-units", "--type=service", "--all", "--plain", "--no-legend", "--no-pager"]
+slices = ["app", "session", "background"]
+
+by_service = 0
+by_state = 1
+by_service_cpu = 2
+by_service_memory = 3
+
+Service = (unit:note[120], name:note[64], state:note[16], detail:note[16], about:note[80], mine:bool, cpu_time:u64, cpu:u64, memory:u64, folder:note[200])
+
+// "app-org.kde.foo\x2dbar@autostart.service" is "app-org.kde.foo-bar@autostart"
+#Plain {
+    +line:note[64] = ""
+    <- unit:text -> t:text {
+        +n = ((unit, ".service") -> ends) ? unit.length - 8 ! unit.length
+        "" -> line
+        +i = 0
+        * i < n and line.length < 60 {
+            ? i + 4 <= n and unit[i..i + 4] == "\\x2d" {
+                "\(line)-" -> line
+                i + 4 -> i
+                next
+            }
+            "\(line)\(unit[i..i + 1])" -> line
+            i + 1 -> i
+        }
+        line -> t
+    }
+}
+
+#Services(linux, peek) {
+    +plain = Plain()
+    +list = List[1024, Service]()
+    // While it is being read. The old one is shown until the new one is complete.
+    +fresh = List[1024, Service]()
+    +order = List[1024, Key]()
+    +asking = Run(linux)
+    +doing = Run(linux)
+    +telling = Run(linux)
+    +said:u8[262144] = 0
+    +used:u64 = 0
+    // 0 is nothing, 1 asks for those of the system, 2 for mine
+    +phase:u64 = 0
+    +is_bound = false
+    +known = false
+    +missing = false
+    +read_at:u64 = 0
+    +uid:u64 = ((102, 0) -> linux.call) -> u64
+
+    +words_said:u8[32768] = 0
+    +words_used:u64 = 0
+    // Whether it still has something to say. `telling.running` is already false when it has ended, but was not read yet.
+    +listens = false
+    +heard:note[120] = ""
+    +heard_mine = false
+    +deed:note[200] = ""
+    +news_is:note[240] = ""
+
+    bind <- {
+        ? is_bound { done }
+        true -> is_bound
+        -> asking.quiet
+        -> asking.bound
+        -> doing.quiet
+        -> telling.quiet
+        -> telling.bound
+    }
+    begin_list <- mine:bool {
+        0 -> used
+        -> asking.clear
+        "systemctl" -> asking
+        mine ? "--user" ! "--system" -> asking
+        *t : list_words { t -> asking }
+        "C" -> asking["LC_ALL"]
+        -> asking.start ! {
+            true -> missing
+            0 -> phase
+            done
+        }
+        mine ? 2 ! 1 -> phase
+    }
+    ask <- {
+        -> bind
+        ? phase != 0 { done }
+        -> fresh.clear
+        false -> begin_list
+    }
+    take_lines <- mine:bool {
+        +from = 0
+        * from < used and fresh.room > 0 {
+            +to = (said[0..used], from) -> line_end
+            +one = said[from..to] -> trim
+            to + 1 -> from
+            +unit = one -> word
+            ? not ((unit, ".service") -> ends) or unit.length > 120 { next }
+            // unit, loaded, active, running, and then what it is
+            +rest = one -> after_word
+            +loaded = rest -> word
+            ? loaded == "not-found" { next }
+            +rest2 = rest -> after_word
+            +rest3 = rest2 -> after_word
+            +s:Service = 0
+            unit -> s.unit
+            unit -> plain -> s.name
+            (rest2 -> word, 16) -> cut -> s.state
+            (rest3 -> word, 16) -> cut -> s.detail
+            (rest3 -> after_word, 80) -> cut -> s.about
+            mine -> s.mine
+            s -> fresh
+        }
+    }
+    // Looks whether somebody has answered. True when there is something new to show.
+    step -> new:bool {
+        false -> new
+        ? phase != 0 {
+            * asking.ready {
+                ? asking.next {
+                    +n = asking.piece.length < said.length - used ? asking.piece.length ! said.length - used
+                    asking.piece[0..n] -> said[used..]
+                    used + n -> used
+                    next
+                }
+                +status = asking.wait
+                +was_mine = phase == 2
+                0 -> phase
+                was_mine -> take_lines
+                ? not was_mine {
+                    true -> begin_list
+                    leave
+                }
+                fresh.count == 0 -> missing
+                -> take_over
+                true -> known
+                true -> new
+                leave
+            }
+        }
+        ? deed.length > 0 and doing.ready {
+            * doing.next { }
+            +status = doing.wait
+            status == 0 ? "\(deed): done" ! "\(deed): systemd said no" -> news_is
+            "" -> deed
+            -> ask
+            ? heard.length > 0 { (heard, heard_mine) -> listen ! { } }
+            true -> new
+        }
+        ? listens {
+            * telling.ready {
+                ? telling.next {
+                    +n = telling.piece.length < words_said.length - words_used ? telling.piece.length ! words_said.length - words_used
+                    telling.piece[0..n] -> words_said[words_used..]
+                    words_used + n -> words_used
+                    true -> new
+                } ! {
+                    +status = telling.wait
+                    false -> listens
+                    true -> new
+                    leave
+                }
+            }
+        }
+    }
+    take_over <- {
+        *i : fresh.count {
+            +s = fresh[i]
+            ? s.state != "active" and s.state != "activating" { next }
+            // What it took before, so that the next look has something to compare with
+            *k : list.count { ? list[k].unit == s.unit and list[k].mine == s.mine {
+                list[k].folder -> s.folder
+                list[k].cpu_time -> s.cpu_time
+                list[k].cpu -> s.cpu
+                list[k].memory -> s.memory
+                leave
+            } }
+            ? s.folder.length == 0 {
+                +unit:note[120] = s.unit
+                ? not s.mine { ? "/sys/fs/cgroup/system.slice/\(unit)" -> peek.has { "/sys/fs/cgroup/system.slice/\(unit)" -> s.folder } }
+                ! { *part : slices {
+                    ? "/sys/fs/cgroup/user.slice/user-\(uid).slice/user@\(uid).service/\(part).slice/\(unit)" -> peek.has { "/sys/fs/cgroup/user.slice/user-\(uid).slice/user@\(uid).service/\(part).slice/\(unit)" -> s.folder }
+                } }
+            }
+            s -> fresh[i]
+        }
+        -> list.clear
+        *i : fresh.count { fresh[i] -> list }
+    }
+    // What they take, `ticks` is how many hundredths of a second all cores had since the last time
+    weigh <- ticks:u64 {
+        *i : list.count {
+            ? list[i].folder.length == 0 { next }
+            +s = list[i]
+            +time = ("\(s.folder)/cpu.stat" -> peek.read, "usage_usec") -> value_of
+            s.cpu_time > 0 and time > s.cpu_time and ticks > 0 ? (time - s.cpu_time) / 10 / ticks ! 0 -> s.cpu
+            ? s.cpu > 1000 { 1000 -> s.cpu }
+            time -> s.cpu_time
+            +m = "\(s.folder)/memory.current" -> peek.read
+            0 -> s.memory
+            +sum = 0
+            *b : m { ? b >= '0' and b <= '9' { sum * 10 + b - '0' -> sum } }
+            sum / 1024 -> s.memory
+            s -> list[i]
+        }
+    }
+
+    // 0 shows all of them, 1 what runs, 2 what has failed
+    arrange <- (by:u64, down:bool, words:text, only:u64) {
+        -> order.clear
+        *i : list.count {
+            +s = list[i]
+            ? only == 1 and s.detail != "running" or only == 2 and s.state != "failed" { next }
+            ? not ((s.name, words) -> holds) and not ((s.about, words) -> holds) { next }
+            +a = by == by_service ? (s.name, 0) -> letters_at ! by == by_state ? (s.state, 0) -> letters_at ! by == by_service_cpu ? s.cpu ! s.memory
+            +b = by == by_service ? (s.name, 8) -> letters_at ! ((s.name, 0) -> letters_at)
+            ? down { a ^ flip -> a }
+            (a, b, i) -> order
+        }
+        -> order.sort
+    }
+    count -> n:u64 { order.count -> n }
+    at <- i:u64 -> s:Service { list[order[i].at] -> s }
+    place <- (unit:text, mine:bool) -> i:u64 {
+        *k : order.count { ? list[order[k].at].unit == unit and list[order[k].at].mine == mine {
+            k -> i
+            done
+        } }
+        fail "it is not shown"
+    }
+    is_known -> yes:bool { known -> yes }
+    is_missing -> yes:bool { missing -> yes }
+    failed -> n:u64 {
+        +sum = 0
+        *i : list.count { ? list[i].state == "failed" { sum + 1 -> sum } }
+        sum -> n
+    }
+
+    // "start", "stop", "restart", "enable" or "disable"
+    act <- (what:text, unit:text, mine:bool) {
+        -> bind
+        ? deed.length > 0 { fail "wait for the last one first" }
+        -> doing.clear
+        "systemctl" -> doing
+        mine ? "--user" ! "--system" -> doing
+        what -> doing
+        "--" -> doing
+        unit -> doing
+        -> doing.start
+        +name:note[64] = unit -> plain
+        "\(name), \(what)" -> deed
+    }
+    // Whether somebody still has to answer
+    at_work -> yes:bool { phase != 0 or deed.length > 0 or listens -> yes }
+    busy -> yes:bool { deed.length > 0 -> yes }
+    news -> t:text { news_is -> t }
+    no_news <- { "" -> news_is }
+
+    // Its state in detail and its last words, which come bit by bit
+    listen <- (unit:text, mine:bool) {
+        -> bind
+        ? listens { -> telling.stop }
+        unit -> heard
+        mine -> heard_mine
+        0 -> words_used
+        -> telling.clear
+        "sh" -> telling
+        "-c" -> telling
+        "systemctl $1 show -p MainPID -p UnitFileState -p NRestarts -p ActiveEnterTimestamp -- \"$2\"; echo; journalctl $1 -u \"$2\" -n 80 --no-pager -o short -q" -> telling
+        "sh" -> telling
+        mine ? "--user" ! "--system" -> telling
+        unit -> telling
+        -> telling.start
+        true -> listens
+    }
+    said_so_far -> t:text { words_said[0..words_used] -> t }
+    fact <- name:text -> t:text { (words_said[0..words_used], name) -> word_of -> t }
+    // Where the log starts, behind the empty line
+    log -> t:text {
+        +end_is = (words_said[0..words_used], "\n\n") -> find ! words_used
+        +from = end_is + 2 < words_used ? end_is + 2 ! words_used
+        words_said[from..words_used] -> t
+    }
+}
+
+test "plain names" {
+    +plain = Plain()
+    must ("foo\\x2dbar.service" -> plain) == "foo-bar"
+    must ("dbus.service" -> plain) == "dbus"
+}

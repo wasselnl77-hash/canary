@@ -1,0 +1,90 @@
+// What starts by itself when somebody logs in. Entries of the system can only be looked at: without some of them there is no desktop.
+<- data { List }
+<- os { Folder, Paths }
+<- reading { Peek, line_end, cut, word_of }
+<- text { ends, starts, trim }
+
+Entry = (file:note[120], name:note[64], about:note[120], command:note[200], mine:bool, on:bool)
+
+// The same file with this one switched on or off. Everything else in it stays as it is.
+#Rewrite {
+    +bytes:u8[16500] = 0
+    +used:u64 = 0
+    put <- text {
+        text -> bytes[used..]
+        used + text.length -> used
+    }
+    <- (old:text, on:bool) -> t:text {
+        0 -> used
+        +from = 0
+        +inside = false
+        +done_it = false
+        * from < old.length {
+            +to = (old, from) -> line_end
+            +one = old[from..to]
+            to + 1 -> from
+            ? (one, "[") -> starts { (one -> trim) == "[Desktop Entry]" -> inside }
+            ? inside and (((one, "Hidden=") -> starts) or ((one, "X-GNOME-Autostart-enabled=") -> starts)) { next }
+            ? used + one.length + 40 > 16384 { fail "this file is too long" }
+            one -> put
+            "\n" -> put
+            ? inside and not done_it {
+                true -> done_it
+                ? not on { "Hidden=true\n" -> put }
+            }
+        }
+        ? not done_it { fail "this is no file of this kind" }
+        bytes[0..used] -> t
+    }
+}
+
+#Startup(linux, peek) {
+    +folder = Folder(linux)
+    +paths = Paths(linux)
+    +rewrite = Rewrite()
+    +entries = List[128, Entry]()
+    +home:note[300] = linux.env["XDG_CONFIG_HOME"] ! "\(linux.env["HOME"] ! "")/.config"
+
+    from_folder <- (path:text, mine:bool) {
+        +here:note[400] = path
+        here -> folder.open ! { done }
+        * folder.next {
+            ? not ((folder.name, ".desktop") -> ends) or folder.name.length > 120 or entries.room == 0 { next }
+            +e:Entry = 0
+            folder.name -> e.file
+            mine -> e.mine
+            +twice = false
+            *k : entries.count { ? entries[k].file == e.file { true -> twice } }
+            ? twice { next }
+            +all = "\(here)/\(e.file)" -> peek.read
+            ? all.length == 0 { next }
+            ((all, "\nName=") -> behind, 64) -> cut -> e.name
+            ((all, "\nComment=") -> behind, 120) -> cut -> e.about
+            ((all, "\nExec=") -> behind, 200) -> cut -> e.command
+            ((all, "\nHidden=") -> behind) != "true" and ((all, "\nX-GNOME-Autostart-enabled=") -> behind) != "false" -> e.on
+            ? e.name.length == 0 { e.file[0..e.file.length - 8 < 64 ? e.file.length - 8 ! 64] -> e.name }
+            e -> entries
+        }
+    }
+    behind <- (all:text, name:text) -> t:text { (all, name[1..]) -> word_of -> t }
+    look <- {
+        -> entries.clear
+        ("\(home)/autostart", true) -> from_folder
+        ("/etc/xdg/autostart", false) -> from_folder
+    }
+    count -> n:u64 { entries.count -> n }
+    at <- i:u64 -> e:Entry { entries[i] -> e }
+    switch <- (i:u64, on:bool) {
+        +e = entries[i]
+        ? not e.mine { fail "it belongs to the system" }
+        +path:note[440] = "\(home)/autostart/\(e.file)"
+        (path, (path -> peek.read, on) -> rewrite) -> paths.secret
+        -> look
+    }
+}
+
+test "switching off and on again" {
+    +rewrite = Rewrite()
+    +old = "[Desktop Entry]\nName=A\nHidden=false\n[Desktop Action x]\nHidden=true\n"
+    must ((old, false) -> rewrite) == "[Desktop Entry]\nHidden=true\nName=A\n[Desktop Action x]\nHidden=true\n"
+}

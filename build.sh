@@ -3,5 +3,5 @@
 # --any makes it run on every 64-bit PC, not only on this one.
 set -e
 cd "$(dirname "$0")"
-for file in reading computer processes looks; do coal test $file.coal; done
+for file in reading computer processes services network startup looks motion soft; do coal test $file.coal; done
 coal build main.coal -o canary --any

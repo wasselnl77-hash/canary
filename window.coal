@@ -1,0 +1,1532 @@
+// Coal 0.7's own `window` with one thing more: `lay` puts a whole row of dots there at once, which Canary's surface needs.
+// A window on a Linux desktop, without any other library: it talks to the desktop (Wayland) itself and draws every dot.
+// +w = Window[640, 400](linux), "Title" -> w.open, draw, -> w.show, then w.wait answers what happens.
+// With (640, 400) -> w.resizable before that, the brackets say how big it can get: Window[3840, 2160](linux) takes no more
+// memory than what is used of it. w.wide_now and w.high_now are how big it is, and `resized` says when that changed.
+// On a screen where everything is shown bigger, everything is drawn bigger, too. All numbers here stay the same.
+// Not only windows: top_edge -> w.panel before open makes a bar at an edge of the screen, and
+// (top_edge | right_edge, 8) -> w.floats something above everything else, that gets `unfocused` when somebody clicks elsewhere.
+<- keymap { Keymap }
+<- letters { codes, letters, dots, heights, per_size, small, normal, big }
+<- sharp { Sharp }
+
+// What can happen
+nothing = 0
+moved = 1
+pressed = 2
+released = 3
+key = 4
+key_up = 5
+closed = 6
+turned = 7
+resized = 8
+// The keys go to this window now, or somebody clicked somewhere else
+focused = 9
+unfocused = 10
+// A popup has gone, because somebody clicked next to it
+popup_closed = 11
+
+// x and y are where the mouse is, `button` is 1 for the left, 2 for the right and 3 for the middle one.
+// `key` is the number of a key, `letter` what it writes, and `turn` how far the wheel was turned, below zero for up.
+// With `popup`, the mouse is over the popup, and x and y count from its corner.
+Event = (what:u64, x:u64, y:u64, button:u64, key:u64, letter:u32, turn:i64, shift:bool, ctrl:bool, alt:bool, popup:bool)
+
+// The edges of the screen, which can be put together with |
+top_edge = 1
+bottom_edge = 2
+left_edge = 4
+right_edge = 8
+
+esc_key = 1
+back_key = 14
+tab_key = 15
+enter_key = 28
+space_key = 57
+home_key = 102
+up_key = 103
+page_up_key = 104
+left_key = 105
+right_key = 106
+end_key = 107
+down_key = 108
+page_down_key = 109
+delete_key = 111
+
+black = 0x000000
+white = 0xFFFFFF
+
+// Far away: the mouse is not in the window
+outside = 1000000
+
+// How Linux wants to hear about bytes that travel together with an open file
+Bytes = (start:u64, size:u64)
+Parcel = (name:u64, name_size:u64, parts:u64, part_count:u64, extra:u64, extra_size:u64, flags:u64)
+
+// The bar of a window, for desktops that leave it to the program
+bar_high = 36
+bar_back = 0x1E1E1E
+bar_front = 0xFFFFFF
+bar_quiet = 0x8C8C8C
+
+// An arrow for desktops that cannot draw one: a row of dots each, # is white and . is black
+arrow = ["#", "##", "#.#", "#..#", "#...#", "#....#", "#.....#", "#......#", "#.......#", "#........#", "#.....#####", "#..#..#", "#.# #..#", "##  #..#", "#    #..#", "     #..#", "      ##"]
+
+// Room for the picture of a popup
+popup_room = 2000000
+// What can be drawn on
+content = 0
+the_bar = 1
+the_popup = 2
+
+// Which letter of the font it is, a box for unknown ones
+glyph <- code:u64 -> n:u64 {
+    0 -> n
+    +low = 0
+    +high = per_size
+    * low < high {
+        +mid = (low + high) / 2
+        ? codes[mid] < code { mid + 1 -> low } ! { mid -> high }
+    }
+    ? low < per_size { ? codes[low] == code { low -> n } }
+}
+
+#Window[wide, high](linux) {
+    // The rows for the bar come first, and right behind each other come as many dots as a row has now. There is room for
+    // drawing everything twice as big, and small windows three times. Behind that comes the popup.
+    +pixels:u32[wide * (high + bar_high) * (wide * high < 1000000 ? 9 ! 4) + popup_room] = 0
+    // How big everything is drawn, in 120ths, and what the desktop would like
+    +scale:u64 = 120
+    +want_scale:u64 = 120
+    +sharp = Sharp()
+    +wide_is:u64 = wide
+    +high_is:u64 = high
+    // Rows that were drawn since the last time
+    +first_row:u64 = 0
+    +last_row:u64 = 1000000
+    +min_w:u64 = wide
+    +min_h:u64 = high
+    // What the desktop wants, 0 for whatever we like
+    +want_w:u64 = 0
+    +want_h:u64 = 0
+    +is_new = false
+    +shown = false
+    // How high our own bar is, 0 when the desktop draws one. What is drawn starts below it.
+    +bar:u64 = 0
+    +origin:u64 = 0
+    +title_is:note[200] = ""
+    +over_bar:u64 = 0
+    +edge:u64 = 0
+    +biggest = false
+    +flexible = false
+    +want_bar:u64 = 0
+    // What is drawn on now: where its dots start, how many a row has, how big it is, and in dots where it ends
+    +aim_is:u64 = 0
+    +base:u64 = 0
+    +stride:u64 = wide
+    +aim_w:u64 = wide
+    +aim_h:u64 = high
+    +end_x:u64 = wide
+    +begin_y:u64 = 0
+    +end_y:u64 = high
+    // A button went down on what is in the window, so the mouse belongs to that until it is up again
+    +inside = false
+
+    // What was copied last, by us or by somebody else
+    +clip:u8[65536] = 0
+    +clip_used:u64 = 0
+    +clips:u64 = 0
+    +device:u64 = 0
+    +source:u64 = 0
+    // Somebody else's text: the newest one that was announced, the one to paste, and how it is called there
+    +fresh_offer:u64 = 0
+    +fresh_kind:u64 = 0
+    +offered:u64 = 0
+    +offered_kind:u64 = 0
+    +dragged:u64 = 0
+    +input_serial:u64 = 0
+    +picture:u64 = 0
+    +fd:u64 = 0
+    +out:u8[4096] = 0
+    +used:u64 = 0
+    +begun:u64 = 0
+    +in:u8[16384] = 0
+    +from:u64 = 0
+    +to:u64 = 0
+    // Files that came with messages
+    +files:u64[16] = 0
+    +file_count:u64 = 0
+    +layout = Keymap()
+    +map:u8[131072] = 0
+    +name_is:note[64] = "coal"
+
+    // What the desktop calls the things that belong to this window
+    +ids:u64 = 1
+    +registry:u64 = 0
+    +compositor:u64 = 0
+    +shm:u64 = 0
+    +wm:u64 = 0
+    +seat:u64 = 0
+    +decorations:u64 = 0
+    +shapes:u64 = 0
+    +pool:u64 = 0
+    +buffer:u64 = 0
+    +decoration:u64 = 0
+    +arrow_is:u64 = 0
+    +surface:u64 = 0
+    +xdg:u64 = 0
+    +top:u64 = 0
+    +pointer:u64 = 0
+    +keyboard:u64 = 0
+    +cursor:u64 = 0
+    +callback:u64 = 0
+    +answered = false
+    +ready = false
+
+    // For screens where everything is bigger. Older desktops only know whole numbers, and say them for every screen.
+    +fractions:u64 = 0
+    +viewports:u64 = 0
+    +fraction:u64 = 0
+    +viewport:u64 = 0
+    +screens:u64[8] = 0
+    +screen_scale:u64[8] = 1
+    +screen_count:u64 = 0
+
+    // For bars and what floats: 0 is a window, 1 a bar and 2 floats
+    +kind:u64 = 0
+    +edges:u64 = 0
+    +gap:u64 = 0
+    +layers:u64 = 0
+    +layers_version:u64 = 0
+    +layer:u64 = 0
+    // Nothing to see, over the whole screen, so that a click anywhere is noticed
+    +behind:u64 = 0
+    +behind_layer:u64 = 0
+    +behind_port:u64 = 0
+    +over_behind = false
+
+    +pop_surface:u64 = 0
+    +pop_xdg:u64 = 0
+    +pop_is:u64 = 0
+    +pop_port:u64 = 0
+    +pop_buffer:u64 = 0
+    +pop_w:u64 = 0
+    +pop_h:u64 = 0
+    +pop_ready = false
+    +pop_first:u64 = 0
+    +pop_last:u64 = 0
+    +over_popup = false
+    // When a click somewhere else closed it. The same click does not count for the window, too.
+    +pop_gone:u64 = 0
+
+    // What else ends the waiting, see `also`
+    +others:u64[16] = 0
+    +other_count:u64 = 0
+
+    +serial:u64 = 0
+    +press_serial:u64 = 0
+    +shape:u64 = 0
+    +mouse_x:u64 = outside
+    +mouse_y:u64 = outside
+    +held:u64 = 0
+    +group:u64 = 0
+    // The key that is held down, and when it writes again
+    +again:u64 = 0
+    +again_at:u64 = 0
+    +delay:u64 = 400
+    +every:u64 = 40
+
+    // Writing messages
+    put <- n:u64 {
+        ? used + 4 > 4096 { fail "too much for the desktop at once" }
+        *i : 4 { n >> (i * 8) & 255 -> u8 -> out[used + i] }
+        used + 4 -> used
+    }
+    put_text <- text {
+        text.length + 1 -> put
+        ? used + text.length + 4 > 4096 { fail "too much for the desktop at once" }
+        text -> out[used..]
+        used + text.length -> used
+        0 -> out[used]
+        used + 1 -> used
+        * used % 4 != 0 {
+            0 -> out[used]
+            used + 1 -> used
+        }
+    }
+    begin <- (object:u64, what:u64) {
+        used -> begun
+        object -> put
+        what -> put
+    }
+    end <- {
+        +long = used - begun
+        long & 255 -> u8 -> out[begun + 6]
+        long >> 8 -> u8 -> out[begun + 7]
+    }
+    new_id -> n:u64 {
+        ids + 1 -> ids
+        ids -> n
+    }
+    send <- {
+        +at = 0
+        * at < used {
+            // 0x4000: a desktop that has gone is an answer, not the end of the program
+            +n = (44, fd, out[at..used], used - at, 0x4000) -> linux.call
+            ? n == -4 { next }
+            ? n <= 0 { fail "the desktop has gone" }
+            at + (n -> u64) -> at
+        }
+        0 -> used
+    }
+    // Sends what is waiting together with an open file
+    send_file <- file:u64 {
+        +extra:u64[3] = [20, 1 | 1 << 32, file]
+        +part:Bytes = (out[0..].address, used)
+        +parcel:Parcel = (0, 0, part.address, 1, extra.address, 24, 0)
+        +n = (46, fd, parcel, 0x4000) -> linux.call
+        ? n != (used -> i64) { fail "the desktop did not take the picture" }
+        0 -> used
+    }
+
+    // Reading messages
+    get <- at:u64 -> n:u64 {
+        in[at] + ((in[at + 1] -> u64) << 8) + ((in[at + 2] -> u64) << 16) + ((in[at + 3] -> u64) << 24) -> n
+    }
+    receive <- {
+        // What is left of the last message moves to the front
+        +rest = to - from
+        *i : rest { in[from + i] -> in[i] }
+        0 -> from
+        rest -> to
+        ? to == 16384 { fail "the desktop said too much at once" }
+        +extra:u64[8] = 0
+        +part:Bytes = (in[to..].address, 16384 - to)
+        +parcel:Parcel = (0, 0, part.address, 1, extra.address, 64, 0)
+        +n:i64 = -4
+        * n == -4 { (47, fd, parcel, 0x40000000) -> linux.call -> n }
+        ? n <= 0 { fail "the desktop has closed the connection" }
+        ? parcel.extra_size >= 20 and extra[1] == (1 | 1 << 32) and extra[0] <= 64 {
+            *i : (extra[0] - 16) / 4 {
+                +one = extra[2 + i / 2] >> (i % 2 * 32) & 0xFFFFFFFF
+                ? file_count == 16 { +c = (3, one) -> linux.call }
+                ! {
+                    one -> files[file_count]
+                    file_count + 1 -> file_count
+                }
+            }
+        }
+        to + (n -> u64) -> to
+    }
+    has_message -> yes:bool {
+        false -> yes
+        ? to - from >= 8 { to - from >= (from + 4 -> get) >> 16 -> yes }
+    }
+    // The file that belongs to the message being read
+    file_in -> got_file:u64 {
+        ? file_count == 0 { fail "the desktop forgot a file" }
+        files[0] -> got_file
+        file_count - 1 -> file_count
+        *i : file_count { files[i + 1] -> files[i] }
+    }
+    // Positions come in 256ths, and can be a little outside
+    place <- n:u64 -> r:u64 { n >= 0x80000000 ? 0 ! n / 256 -> r }
+
+    bind <- (name:u64, what:text, version:u64) -> id:u64 {
+        +fresh = new_id
+        (registry, 0) -> begin
+        name -> put
+        what -> put_text
+        version -> put
+        fresh -> put
+        -> end
+        fresh -> id
+    }
+    offer <- at:u64 {
+        +name = at + 8 -> get
+        +long = at + 12 -> get
+        ? long < 1 or long > 200 { done }
+        +what = in[at + 16..at + 15 + long]
+        ? what == "wl_compositor" { (name, what, 4) -> bind -> compositor }
+        ! ? what == "wl_shm" { (name, what, 1) -> bind -> shm }
+        ! ? what == "xdg_wm_base" { (name, what, 1) -> bind -> wm }
+        ! ? what == "wl_seat" and seat == 0 { (name, what, 5) -> bind -> seat }
+        ! ? what == "zxdg_decoration_manager_v1" { (name, what, 1) -> bind -> decorations }
+        ! ? what == "wl_data_device_manager" { (name, what, 1) -> bind -> clips }
+        ! ? what == "wp_cursor_shape_manager_v1" { (name, what, 1) -> bind -> shapes }
+        ! ? what == "wp_fractional_scale_manager_v1" { (name, what, 1) -> bind -> fractions }
+        ! ? what == "wp_viewporter" { (name, what, 1) -> bind -> viewports }
+        ! ? what == "zwlr_layer_shell_v1" {
+            +offered_version = at + 16 + (long + 3) / 4 * 4 -> get
+            offered_version < 4 ? offered_version ! 4 -> layers_version
+            (name, what, layers_version) -> bind -> layers
+        }
+        ! ? what == "wl_output" and screen_count < 8 and (at + 16 + (long + 3) / 4 * 4 -> get) >= 2 {
+            (name, what, 2) -> bind -> screens[screen_count]
+            screen_count + 1 -> screen_count
+        }
+    }
+    // The layout of the keyboard comes as a file
+    learn <- long:u64 {
+        +from_there = file_in
+        +size = long < 131072 ? long ! 131072
+        +n = (17, from_there, map[0..], size, 0) -> linux.call
+        +c = (3, from_there) -> linux.call
+        ? n > 0 { map[0..n -> u64] -> layout.read }
+    }
+    modifiers -> e:Event {
+        (nothing, mouse_x, mouse_y, 0, 0, 0, 0, held & 1 == 1, held & 4 == 4, held & 8 == 8, over_popup) -> e
+    }
+    // One message, and what it means for the program
+    take -> e:Event {
+        * not has_message { -> receive }
+        +at = from
+        +who = at -> get
+        +head = at + 4 -> get
+        +what = head & 0xFFFF
+        ? head >> 16 < 8 { fail "the desktop said something strange" }
+        from + (head >> 16) -> from
+        +got = modifiers
+        ? who == 1 and what == 0 {
+            +long = at + 16 -> get
+            ? long > 0 and long < 200 { fail "the desktop refused the window: \(in[at + 20..at + 19 + long])" }
+            fail "the desktop refused the window"
+        }
+        ? who == registry and what == 0 { at -> offer }
+        ? who == callback { true -> answered }
+        ? who == wm and what == 0 {
+            (wm, 3) -> begin
+            (at + 8 -> get) -> put
+            -> end
+            -> send
+        }
+        ? who == xdg and what == 0 and xdg != 0 {
+            (xdg, 4) -> begin
+            (at + 8 -> get) -> put
+            -> end
+            true -> ready
+            ? fit_in { resized -> got.what }
+        }
+        ? who == top and what == 0 and top != 0 {
+            at + 8 -> get -> want_w
+            at + 12 -> get -> want_h
+            // Which of its states it is in: 1 is as big as the screen, 2 even without a bar
+            false -> biggest
+            *i : (at + 16 -> get) / 4 { ? (at + 20 + i * 4 -> get) <= 2 { true -> biggest } }
+        }
+        ? layer != 0 and who == layer {
+            ? what == 0 {
+                (layer, 6) -> begin
+                (at + 8 -> get) -> put
+                -> end
+                at + 12 -> get -> want_w
+                at + 16 -> get -> want_h
+                true -> ready
+                ? fit_in { resized -> got.what }
+            }
+            ? what == 1 { closed -> got.what }
+        }
+        ? behind_layer != 0 and who == behind_layer and what == 0 { at -> fill_behind }
+        ? fraction != 0 and who == fraction and what == 0 { at + 8 -> get -> want_scale }
+        ? fraction == 0 {
+            *i : screen_count { ? who == screens[i] and what == 3 { at + 8 -> get -> screen_scale[i] } }
+            // The window is on this screen now
+            ? who == surface and what == 0 and surface != 0 {
+                *i : screen_count { ? screens[i] == (at + 8 -> get) { screen_scale[i] * 120 -> want_scale } }
+            }
+        }
+        // Another screen, or somebody changed how big everything is
+        ? shown and (want_scale -> can_be) != scale { ? fit_in { resized -> got.what } }
+        ? pop_xdg != 0 and who == pop_xdg and what == 0 {
+            (pop_xdg, 4) -> begin
+            (at + 8 -> get) -> put
+            -> end
+            true -> pop_ready
+            -> show_popup
+        }
+        ? pop_is != 0 and who == pop_is and what == 1 {
+            -> close_popup
+            linux.clock.ms -> pop_gone
+            popup_closed -> got.what
+        }
+        ? who == decoration and what == 0 and decoration != 0 { (at + 8 -> get) == 1 ? bar_high ! 0 -> want_bar }
+        ? device != 0 and who == device { (at, what) -> clip_news }
+        ? fresh_offer != 0 and who == fresh_offer and what == 0 {
+            +long = at + 8 -> get
+            ? long > 0 and long < 200 { (in[at + 12..at + 11 + long] -> kind_of, fresh_kind) -> better -> fresh_kind }
+        }
+        ? source != 0 and who == source {
+            ? what == 1 { -> hand_over }
+            ? what == 2 {
+                (source, 1) -> just
+                0 -> source
+            }
+        }
+        ? who == top and what == 1 and top != 0 { closed -> got.what }
+        ? who == pointer and pointer != 0 {
+            ? what == 0 or what == 2 {
+                +skip = what == 0 ? 4 ! 0
+                ? what == 0 {
+                    at + 8 -> get -> serial
+                    pop_surface != 0 and (at + 12 -> get) == pop_surface -> over_popup
+                    behind != 0 and (at + 12 -> get) == behind -> over_behind
+                    0 -> shape
+                    1 -> look
+                }
+                (at + 12 + skip -> get) -> place -> mouse_x
+                (at + 16 + skip -> get) -> place -> mouse_y
+                moved -> got.what
+                ? over_behind {
+                    outside -> mouse_x
+                    outside -> mouse_y
+                }
+                ? bar > 0 and not over_popup { -> under_mouse }
+            }
+            ? what == 1 {
+                outside -> mouse_x
+                outside -> mouse_y
+                moved -> got.what
+                false -> over_popup
+                false -> over_behind
+                0 -> edge
+                0 -> bar_hot
+            }
+            ? what == 3 {
+                at + 8 -> get -> press_serial
+                press_serial -> input_serial
+                +button = at + 16 -> get
+                button == 272 ? 1 ! button == 273 ? 2 ! button == 274 ? 3 ! 4 -> got.button
+                (at + 20 -> get) == 1 ? pressed ! released -> got.what
+                ? over_behind {
+                    ? got.what == pressed and pop_surface != 0 {
+                        // The desktop leaves that to us, because it is our own surface
+                        -> close_popup
+                        popup_closed -> got.what
+                    } ! { got.what == pressed and linux.clock.ms > pop_gone + 100 ? unfocused ! nothing -> got.what }
+                    got -> e
+                    done
+                }
+                // The bar and the edges belong to the window, not to what is in it
+                ? (at + 20 -> get) == 1 { ? edge == 0 and over_bar == 0 { true -> inside } }
+                ! ? inside {
+                    false -> inside
+                    mouse_x -> got.x
+                    mouse_y -> got.y
+                    got -> e
+                    done
+                }
+                ? bar > 0 and (edge != 0 or over_bar != 0) {
+                    nothing -> got.what
+                    ? got.button == 1 { ? ((at + 20 -> get) == 1) -> bar_pressed { closed -> got.what } }
+                }
+            }
+            ? what == 4 and (at + 12 -> get) == 0 {
+                // One step of a wheel is 10 or 15, and fingers on a touchpad send small ones
+                ((at + 16 -> get) -> i32) / 256 -> got.turn
+                turned -> got.what
+            }
+            mouse_x -> got.x
+            mouse_y -> got.y
+            over_popup -> got.popup
+        }
+        ? who == keyboard and keyboard != 0 {
+            ? what == 0 { (at + 12 -> get) -> learn }
+            ? what == 1 and (at + 12 -> get) == surface {
+                focused -> got.what
+                ? kind == 2 and layer != 0 and layers_version >= 4 {
+                    // It has the keys now, and from here on somebody else may take them
+                    (layer, 4) -> begin
+                    2 -> put
+                    -> end
+                    (surface, 6) -> just
+                }
+            }
+            // Whoever leaves the window does not hold its keys any more
+            ? what == 2 {
+                0 -> again
+                -> layout.forget
+                // They may only have gone to our own popup
+                ? (at + 12 -> get) == surface and pop_surface == 0 and (behind == 0 or linux.clock.ms > pop_gone + 100) { unfocused -> got.what }
+            }
+            ? what == 3 {
+                at + 16 -> get -> got.key
+                at + 8 -> get -> input_serial
+                ? (at + 20 -> get) == 1 {
+                    key -> got.what
+                    (got.key, held, group) -> layout.letter -> got.letter
+                    got.key -> again
+                    linux.clock.ms + delay -> again_at
+                } ! {
+                    key_up -> got.what
+                    ? got.key == again { 0 -> again }
+                }
+            }
+            ? what == 4 {
+                (at + 12 -> get) | (at + 16 -> get) | (at + 20 -> get) -> held
+                at + 24 -> get -> group
+            }
+            ? what == 5 {
+                +rate = at + 8 -> get
+                rate == 0 ? 0 ! 1000 / rate -> every
+                at + 12 -> get -> delay
+            }
+        }
+        got -> e
+    }
+    // Until the desktop has read everything so far
+    settle <- {
+        false -> answered
+        new_id -> callback
+        (1, 0) -> begin
+        callback -> put
+        -> end
+        -> send
+        * not answered { +w = take }
+    }
+    connect <- {
+        +folder = linux.env["XDG_RUNTIME_DIR"] ! ""
+        +name = linux.env["WAYLAND_DISPLAY"] ! "wayland-0"
+        +address:u8[110] = 0
+        ? folder.length + name.length > 100 or name.length == 0 { fail "the way to the desktop is too long" }
+        1 -> address[0]
+        ? name[0] == '/' { name -> address[2..] } ! { "\(folder)/\(name)" -> address[2..] }
+        +s = (41, 1, 0x80001, 0) -> linux.call
+        ? s < 0 { fail "no way to talk to a desktop" }
+        s -> u64 -> fd
+        ? ((42, fd, address[0..], 110) -> linux.call) < 0 { fail "there is no Wayland desktop here" }
+    }
+    // Which part of the bar is hot: 1 is the bar itself, 2 the cross, 3 the box, 4 the line
+    bar_hot <- part:u64 {
+        ? part == over_bar { done }
+        part -> over_bar
+        ? shown { -> draw_bar }
+    }
+    // What the mouse is over, when the edges and the bar are ours
+    under_mouse <- {
+        ? inside {
+            mouse_y < bar ? 0 ! mouse_y - bar -> mouse_y
+            done
+        }
+        +full = high_is + bar
+        0 -> edge
+        ? flexible and not biggest {
+            ? mouse_y < 5 { 1 -> edge }
+            ? mouse_y + 6 > full { 2 -> edge }
+            ? mouse_x < 6 { edge | 4 -> edge }
+            ? mouse_x + 6 > wide_is { edge | 8 -> edge }
+        }
+        +part = 0
+        ? mouse_y < bar { 1 -> part }
+        ? part == 1 and edge == 0 {
+            ? mouse_x + 44 >= wide_is { 2 -> part }
+            ! ? flexible and mouse_x + 88 >= wide_is { 3 -> part }
+            ! ? mouse_x + (flexible ? 132 ! 88) >= wide_is { 4 -> part }
+        }
+        part -> bar_hot
+        ? edge != 0 { edge == 1 ? 19 ! edge == 2 ? 22 ! edge == 4 ? 25 ! edge == 8 ? 18 ! edge == 5 ? 21 ! edge == 9 ? 20 ! edge == 6 ? 24 ! 23 -> look }
+        ! ? part != 0 or shape >= 18 { 1 -> look }
+        // Inside, everything counts from below the bar
+        ? edge != 0 or part != 0 {
+            outside -> mouse_x
+            outside -> mouse_y
+        } ! { mouse_y - bar -> mouse_y }
+    }
+    bar_pressed <- down:bool -> close:bool {
+        false -> close
+        ? edge != 0 {
+            ? down {
+                (top, 6) -> begin
+                seat -> put
+                press_serial -> put
+                edge -> put
+                -> end
+            }
+            done
+        }
+        ? over_bar == 1 and down { -> drag }
+        ? over_bar == 2 and not down { true -> close }
+        ? over_bar == 3 and not down { (top, biggest ? 10 ! 9) -> just }
+        ? over_bar == 4 and not down { (top, 13) -> just }
+    }
+    just <- (object:u64, what:u64) {
+        (object, what) -> begin
+        -> end
+    }
+    draw_bar <- {
+        +before = aim_is
+        the_bar -> aim
+        (0, 0, wide_is, bar, bar_back) -> box
+        (12, 8, normal, bar_front, title_is) -> write
+        +y = bar / 2
+        // So the title never runs into the buttons
+        +more = flexible
+        +buttons = wide_is > 132 ? wide_is - (more ? 132 ! 88) ! 0
+        (buttons, 0, wide_is - buttons, bar, bar_back) -> box
+        +x = wide_is - 44
+        ? over_bar >= 2 { (wide_is - 44 * (over_bar == 4 and not more ? 2 ! over_bar - 1), 0, 44, bar, 0x3A3A3A) -> box }
+        ? scale == 120 {
+            *i : 10 {
+                (x + 17 + i, y - 5 + i, bar_front) -> dot
+                (x + 26 - i, y - 5 + i, bar_front) -> dot
+            }
+        } ! {
+            +fx = x -> f64
+            +fy = y -> f64
+            (fx + 17.5, fy - 4.5, fx + 26.5, fy + 4.5, 1.2, bar_front) -> line
+            (fx + 26.5, fy - 4.5, fx + 17.5, fy + 4.5, 1.2, bar_front) -> line
+        }
+        ? more { (x - 44 + 17, y - 5, 10, 10, bar_front) -> frame }
+        (x - (more ? 88 ! 44) + 17, y, 10, 1, bar_front) -> box
+        before -> aim
+    }
+    // From here on everything is drawn on this
+    aim <- on:u64 {
+        on -> aim_is
+        on == content ? bar ! 0 -> origin
+        on == the_popup ? pixels.length - popup_room ! 0 -> base
+        on == the_popup ? pop_w ! wide_is -> aim_w
+        on == the_popup ? pop_h ! on == the_bar ? bar ! high_is -> aim_h
+        aim_w -> dots_for -> stride
+        stride -> end_x
+        origin -> dots_for -> begin_y
+        origin + aim_h -> dots_for -> end_y
+    }
+    // How many dots a length has on the screen
+    dots_for <- n:u64 -> d:u64 { (n * scale + 60) / 120 -> d }
+    // The row of the screen where the row y of what is drawn on starts, for `fill` and `blend`
+    row_for <- y:u64 -> d:u64 { y + origin -> dots_for -> d }
+    // How big it can be drawn, with the room there is
+    can_be <- want:u64 -> s:u64 {
+        +step = viewport == 0 ? 120 ! 5
+        want < 120 ? 120 ! want > 360 ? 360 ! want -> s
+        * s > 120 and ((wide_is * s + 60) / 120) * (((high_is + bar) * s + 60) / 120) > pixels.length - popup_room { s - step -> s }
+        ? s < 120 { 120 -> s }
+    }
+    // Takes the size the desktop wants, as far as that is possible. Whether something changed.
+    fit_in -> yes:bool {
+        +other_bar = want_bar != bar
+        want_bar -> bar
+        +w = want_w == 0 ? wide_is ! want_w
+        +h = want_h == 0 ? high_is ! want_h > bar ? want_h - bar ! 1
+        ? w > wide { wide -> w }
+        ? h > high { high -> h }
+        ? w < min_w { min_w -> w }
+        ? h < min_h { min_h -> h }
+        w != wide_is or h != high_is or other_bar -> yes
+        w -> wide_is
+        h -> high_is
+        +s = want_scale -> can_be
+        ? s != scale { true -> yes }
+        ? yes {
+            s -> scale
+            scale -> sharp.set_scale
+            true -> is_new
+            // Everything is somewhere else now
+            -> close_popup
+            content -> aim
+            0 -> first_row
+            1000000 -> last_row
+            *i : stride * end_y { 0 -> pixels[i] }
+        }
+        ! ? shown {
+            // Nothing to draw, but the desktop waits for an answer
+            (surface, 6) -> just
+        }
+    }
+    // Memory that the desktop sees too. What is not used of it takes no room.
+    share <- {
+        +bytes = pixels.length * 4 + 4096
+        +name:u8[8] = 0
+        "coal" -> name[0..]
+        +m = (319, name[0..], 1) -> linux.call
+        ? m < 0 { fail "no memory to share" }
+        ? ((77, m, bytes) -> linux.call) != 0 { fail "no memory to share" }
+        m -> u64 -> picture
+        new_id -> pool
+        (shm, 0) -> begin
+        pool -> put
+        bytes -> put
+        -> end
+        picture -> send_file
+    }
+    // Says which part of that memory is a picture, and how big it is
+    picture_at <- (start:u64, w:u64, h:u64, with_holes:u64) -> id:u64 {
+        +fresh = new_id
+        (pool, 0) -> begin
+        fresh -> put
+        start -> put
+        w -> put
+        h -> put
+        w * 4 -> put
+        with_holes -> put
+        -> end
+        fresh -> id
+    }
+    make_arrow <- {
+        +dots:u32[204] = 0
+        *y : arrow.length { *x : arrow[y].length { ? arrow[y][x] != ' ' { arrow[y][x] == '#' ? 0xFFFFFFFF ! 0xFF000000 -> dots[y * 12 + x] } } }
+        +start = pixels.length * 4
+        +n = (18, picture, dots, 816, start) -> linux.call
+        new_id -> arrow_is
+        (compositor, 0) -> begin
+        arrow_is -> put
+        -> end
+        +b = (start, 12, 17, 0) -> picture_at
+        (arrow_is, 1) -> begin
+        b -> put
+        0 -> put
+        0 -> put
+        -> end
+        (arrow_is, 6) -> just
+    }
+    // The name the desktop knows this program by, like the one of its .desktop file. Say it before open.
+    app <- name:text { name -> name_is }
+    // It starts with this size and can be changed, up to what stands in the brackets. Say it before open.
+    resizable <- (w:u64, h:u64) {
+        true -> flexible
+        w < wide ? w ! wide -> wide_is
+        h < high ? h ! high -> high_is
+        wide_is < 160 ? wide_is ! 160 -> min_w
+        high_is < 80 ? high_is ! 80 -> min_h
+    }
+    smallest <- (w:u64, h:u64) {
+        w < wide_is ? w ! wide_is -> min_w
+        h < high_is ? h ! high_is -> min_h
+        ? top != 0 { -> say_limits }
+    }
+    // A bar at this edge of the screen: as long as the edge, and other windows stay off it. How thick it is stands in the
+    // brackets or in `resizable`. Not every desktop has room for bars of programs, then `open` fails. Say it before open.
+    panel <- edge_is:u64 {
+        1 -> kind
+        edge_is -> edges
+    }
+    // Above all windows, at these edges and a little away from them, or in the middle for 0. When somebody clicks anywhere
+    // else, `unfocused` comes. On desktops that cannot do that, it is a window like others. Say it before open.
+    floats <- (edges_are:u64, away:u64) {
+        2 -> kind
+        edges_are -> edges
+        away -> gap
+    }
+    is_floating -> yes:bool { layer != 0 -> yes }
+    // How much bigger it is drawn, 1 for as it is
+    drawn_by -> f:f64 { (scale -> f64) / 120 -> f }
+    wide_now -> w:u64 { wide_is -> w }
+    high_now -> h:u64 { high_is -> h }
+    open <- title:text {
+        ? title.length > 200 { fail "this title is too long" }
+        content -> aim
+        -> connect
+        new_id -> registry
+        (1, 1) -> begin
+        registry -> put
+        -> end
+        -> settle
+        ? compositor == 0 or shm == 0 or wm == 0 { fail "this desktop has no windows for us" }
+        ? kind == 1 and layers == 0 { fail "this desktop has no room for bars of programs" }
+        -> share
+        ? kind == 2 and layers != 0 and viewports != 0 { -> open_behind }
+        new_surface -> surface
+        ? fractions != 0 and viewports != 0 {
+            new_id -> fraction
+            (fractions, 1) -> begin
+            fraction -> put
+            surface -> put
+            -> end
+            surface -> new_viewport -> viewport
+        }
+        ? kind != 0 and layers != 0 { -> open_layer } ! { title -> open_window }
+        ? clips != 0 and seat != 0 {
+            new_id -> device
+            (clips, 1) -> begin
+            device -> put
+            seat -> put
+            -> end
+        }
+        ? seat != 0 {
+            new_id -> pointer
+            (seat, 0) -> begin
+            pointer -> put
+            -> end
+            new_id -> keyboard
+            (seat, 1) -> begin
+            keyboard -> put
+            -> end
+            ? shapes != 0 {
+                new_id -> cursor
+                (shapes, 1) -> begin
+                cursor -> put
+                pointer -> put
+                -> end
+            } ! { -> make_arrow }
+        }
+        (surface, 6) -> just
+        -> send
+        * not ready { +w = take }
+        // The desktop may only have told by now who draws the bar
+        -> say_limits
+    }
+    new_surface -> id:u64 {
+        +fresh = new_id
+        (compositor, 0) -> begin
+        fresh -> put
+        -> end
+        fresh -> id
+    }
+    new_viewport <- of:u64 -> id:u64 {
+        +fresh = new_id
+        (viewports, 1) -> begin
+        fresh -> put
+        of -> put
+        -> end
+        fresh -> id
+    }
+    // Shows a picture as big as this, however many dots it has
+    stretch <- (port_is:u64, w:u64, h:u64) {
+        (port_is, 2) -> begin
+        w -> put
+        h -> put
+        -> end
+    }
+    new_layer <- (of:u64, how_high:u64) -> id:u64 {
+        +fresh = new_id
+        (layers, 0) -> begin
+        fresh -> put
+        of -> put
+        0 -> put
+        how_high -> put
+        name_is -> put_text
+        -> end
+        fresh -> id
+    }
+    open_layer <- {
+        (surface, kind == 1 ? 2 ! 3) -> new_layer -> layer
+        +lies = edges & (top_edge | bottom_edge) != 0
+        ? kind == 1 {
+            // As long as the edge, so it holds on to the ones next to it, too
+            edges | (lies ? left_edge | right_edge ! top_edge | bottom_edge) -> edges
+            1 -> min_w
+            1 -> min_h
+        } ! {
+            wide_is -> min_w
+            high_is -> min_h
+        }
+        (layer, 0) -> begin
+        kind == 1 and lies ? 0 ! wide_is -> put
+        kind == 1 and not lies ? 0 ! high_is -> put
+        -> end
+        (layer, 1) -> begin
+        edges -> put
+        -> end
+        ? kind == 1 {
+            (layer, 2) -> begin
+            lies ? high_is ! wide_is -> put
+            -> end
+        } ! {
+            (layer, 3) -> begin
+            *i : 4 { gap -> put }
+            -> end
+        }
+        // 1 is all keys at once, 2 only when somebody clicks on it
+        (layer, 4) -> begin
+        kind == 2 ? 1 ! layers_version >= 4 ? 2 ! 0 -> put
+        -> end
+    }
+    open_behind <- {
+        new_surface -> behind
+        (behind, 2) -> new_layer -> behind_layer
+        behind -> new_viewport -> behind_port
+        (behind_layer, 1) -> begin
+        15 -> put
+        -> end
+        // Also over bars
+        (behind_layer, 2) -> begin
+        0xFFFFFFFF -> put
+        -> end
+        (behind, 6) -> just
+    }
+    fill_behind <- at:u64 {
+        (behind_layer, 6) -> begin
+        (at + 8 -> get) -> put
+        -> end
+        // One dot that lets everything through, as big as the screen. Nothing was ever written at this place.
+        +one = (pixels.length * 4 + 2048, 1, 1, 0) -> picture_at
+        (behind, 1) -> begin
+        one -> put
+        0 -> put
+        0 -> put
+        -> end
+        (behind_port, at + 12 -> get, at + 16 -> get) -> stretch
+        (behind, 6) -> just
+    }
+    open_window <- title:text {
+        0 -> kind
+        new_id -> xdg
+        (wm, 2) -> begin
+        xdg -> put
+        surface -> put
+        -> end
+        new_id -> top
+        (xdg, 1) -> begin
+        top -> put
+        -> end
+        title -> retitle
+        (top, 3) -> begin
+        name_is -> put_text
+        -> end
+        ? decorations != 0 {
+            new_id -> decoration
+            (decorations, 1) -> begin
+            decoration -> put
+            top -> put
+            -> end
+            (decoration, 1) -> begin
+            2 -> put
+            -> end
+        } ! { bar_high -> want_bar }
+        -> say_limits
+    }
+    // When biggest and smallest are the same, it keeps its size
+    say_limits <- {
+        ? top == 0 { done }
+        (top, 7) -> begin
+        wide -> put
+        high + bar -> put
+        -> end
+        (top, 8) -> begin
+        min_w -> put
+        min_h + bar -> put
+        -> end
+    }
+    retitle <- title:text {
+        title -> title_is
+        ? top == 0 { done }
+        ? shown and bar > 0 { -> draw_bar }
+        (top, 2) -> begin
+        title -> put_text
+        -> end
+    }
+    // Everything drawn so far appears
+    show <- {
+        ? bar > 0 and (is_new or not shown) { -> draw_bar }
+        +full = high_is + bar -> dots_for
+        +row_is = wide_is -> dots_for
+        ? last_row > full { full -> last_row }
+        +old = is_new ? buffer ! 0
+        ? buffer == 0 or is_new {
+            (0, row_is, full, 1) -> picture_at -> buffer
+            false -> is_new
+            ? viewport != 0 { (viewport, wide_is, high_is + bar) -> stretch }
+            ! ? screen_count > 0 {
+                (surface, 8) -> begin
+                scale / 120 -> put
+                -> end
+            }
+        }
+        true -> shown
+        ? first_row < last_row { (surface, buffer, 0, row_is, first_row, last_row) -> hand_in }
+        (surface, 6) -> just
+        ? old != 0 { (old, 0) -> just }
+        1000000 -> first_row
+        0 -> last_row
+        -> show_popup
+        -> send
+    }
+    // Copies some rows to where the desktop sees them, and says so
+    hand_in <- (to_surface:u64, picture_is:u64, start:u64, row_is:u64, up:u64, down:u64) {
+        +size = (down - up) * row_is * 4
+        +at = start + up * row_is
+        +n = (18, picture, pixels[at].address, size, at * 4) -> linux.call
+        ? n != (size -> i64) { fail "the picture could not be handed over" }
+        (to_surface, 1) -> begin
+        picture_is -> put
+        0 -> put
+        0 -> put
+        -> end
+        (to_surface, 9) -> begin
+        0 -> put
+        up -> put
+        row_is -> put
+        down - up -> put
+        -> end
+    }
+
+    // Opens a popup under (or, when there is no room, above) a part of the window. It can reach over the edge of the window.
+    // Draw on it after -> w.to_popup, and on the window again after -> w.to_window. It appears with `show`.
+    popup <- (x:u64, y:u64, w:u64, h:u64, wide_of_it:u64, high_of_it:u64) {
+        -> close_popup
+        ? wide_of_it == 0 or high_of_it == 0 or (wide_of_it -> dots_for) * (high_of_it -> dots_for) > popup_room { fail "a popup cannot have this size" }
+        wide_of_it -> pop_w
+        high_of_it -> pop_h
+        +where_to = new_id
+        (wm, 1) -> begin
+        where_to -> put
+        -> end
+        (where_to, 1) -> begin
+        pop_w -> put
+        pop_h -> put
+        -> end
+        (where_to, 2) -> begin
+        x -> put
+        y + bar -> put
+        w > 0 ? w ! 1 -> put
+        h > 0 ? h ! 1 -> put
+        -> end
+        // From the lower left corner of that part to the lower right, and it may turn around or move sideways
+        (where_to, 3) -> begin
+        6 -> put
+        -> end
+        (where_to, 4) -> begin
+        8 -> put
+        -> end
+        (where_to, 5) -> begin
+        1 | 2 | 8 -> put
+        -> end
+        new_surface -> pop_surface
+        ? viewport != 0 { pop_surface -> new_viewport -> pop_port }
+        ! ? scale > 120 {
+            (pop_surface, 8) -> begin
+            scale / 120 -> put
+            -> end
+        }
+        new_id -> pop_xdg
+        (wm, 2) -> begin
+        pop_xdg -> put
+        pop_surface -> put
+        -> end
+        new_id -> pop_is
+        (pop_xdg, 2) -> begin
+        pop_is -> put
+        xdg -> put
+        where_to -> put
+        -> end
+        ? layer != 0 {
+            (layer, 5) -> begin
+            pop_is -> put
+            -> end
+        }
+        (where_to, 0) -> just
+        ? seat != 0 and input_serial != 0 {
+            (pop_is, 1) -> begin
+            seat -> put
+            input_serial -> put
+            -> end
+        }
+        (pop_surface, 6) -> just
+        0 -> pop_first
+        1000000 -> pop_last
+        *i : (pop_w -> dots_for) * (pop_h -> dots_for) { 0 -> pixels[pixels.length - popup_room + i] }
+    }
+    has_popup -> yes:bool { pop_surface != 0 -> yes }
+    to_popup <- {
+        ? pop_surface == 0 { fail "there is no popup" }
+        the_popup -> aim
+    }
+    to_window <- { content -> aim }
+    show_popup <- {
+        // It cannot be shown before the desktop has found a place for it
+        ? pop_surface == 0 or not pop_ready { done }
+        +full = pop_h -> dots_for
+        +row_is = pop_w -> dots_for
+        +start = pixels.length - popup_room
+        ? pop_last > full { full -> pop_last }
+        ? pop_first >= pop_last { done }
+        ? pop_buffer == 0 {
+            (start * 4, row_is, full, 1) -> picture_at -> pop_buffer
+            ? pop_port != 0 { (pop_port, pop_w, pop_h) -> stretch }
+        }
+        (pop_surface, pop_buffer, start, row_is, pop_first, pop_last) -> hand_in
+        (pop_surface, 6) -> just
+        1000000 -> pop_first
+        0 -> pop_last
+    }
+    close_popup <- {
+        ? pop_surface == 0 { done }
+        ? aim_is == the_popup { content -> aim }
+        ? pop_port != 0 { (pop_port, 0) -> just }
+        (pop_is, 0) -> just
+        (pop_xdg, 0) -> just
+        (pop_surface, 0) -> just
+        ? pop_buffer != 0 { (pop_buffer, 0) -> just }
+        0 -> pop_port
+        0 -> pop_is
+        0 -> pop_xdg
+        0 -> pop_surface
+        0 -> pop_buffer
+        false -> pop_ready
+        ? over_popup {
+            false -> over_popup
+            outside -> mouse_x
+            outside -> mouse_y
+        }
+    }
+
+    // For somebody else who waits. With a window, `also` is the better way, because it knows more about when to go on.
+    number -> n:i64 { fd -> i64 -> n }
+    // A clock that only goes forward, in milliseconds
+    ms -> n:u64 { linux.clock.ms -> n }
+    // Sleeps until something happens
+    wait -> e:Event { outside * 1000 -> wait_up_to -> e }
+    // The same, but not longer than some milliseconds. Then what happened is `nothing`, which is good for things that move.
+    wait_up_to <- ms:u64 -> e:Event {
+        ms -> wait_for_all -> e
+        -> forget_others
+    }
+    // Something else that ends the waiting once: run.number -> w.also, or whatever else has a `number`, see lib/wait.coal.
+    // Say it before every time you wait. What happened is `nothing` then.
+    also <- n:i64 {
+        ? n < 0 { done }
+        *i : other_count { ? others[i] == (n -> u64) | 1 << 32 { done } }
+        ? other_count == 16 { fail "this is more than there is room for to wait at once" }
+        (n -> u64) | 1 << 32 -> others[other_count]
+        other_count + 1 -> other_count
+    }
+    forget_others <- { 0 -> other_count }
+    wait_for_all <- ms:u64 -> e:Event {
+        +until = linux.clock.ms + ms
+        modifiers -> e
+        * {
+            ? used > 0 { -> send }
+            ? not has_message {
+                +now = linux.clock.ms
+                +due = again != 0 and every != 0 and now >= again_at
+                +rest = again != 0 and every != 0 and again_at < until ? again_at ! until
+                +left = due or now >= until ? 0 ! rest - now < 1000000 ? rest - now ! 1000000
+                // Asks Linux whether there is something to read
+                +asked:u64[17] = 0
+                fd | 1 << 32 -> asked[0]
+                *i : other_count { others[i] -> asked[1 + i] }
+                +n = (7, asked, other_count + 1, left) -> linux.call
+                // This comes first: maybe the key that would write again is up already
+                ? n > 0 and asked[0] >> 48 != 0 {
+                    -> receive
+                    next
+                }
+                ? due {
+                    now + every -> again_at
+                    +more:Event = modifiers
+                    key -> more.what
+                    again -> more.key
+                    (again, held, group) -> layout.letter -> more.letter
+                    more -> e
+                    leave
+                }
+                ? n > 0 or now >= until { leave }
+                next
+            }
+            take -> e
+            ? used > 0 { -> send }
+            ? e.what != nothing { leave }
+        }
+    }
+    // The names text goes by, the best one has the highest number
+    kind_of <- name:text -> n:u64 { name == "text/plain;charset=utf-8" ? 3 ! name == "UTF8_STRING" ? 2 ! name == "text/plain" ? 1 ! 0 -> n }
+    better <- (a:u64, b:u64) -> n:u64 { a > b ? a ! b -> n }
+    clip_news <- (at:u64, what:u64) {
+        ? what == 0 {
+            at + 8 -> get -> fresh_offer
+            0 -> fresh_kind
+        }
+        // Something is dragged over the window, which is not for us
+        ? what == 1 { at + 24 -> get -> dragged }
+        ? what == 2 and dragged != 0 {
+            (dragged, 2) -> just
+            0 -> dragged
+        }
+        ? what == 5 {
+            ? offered != 0 { (offered, 2) -> just }
+            at + 8 -> get -> offered
+            offered != 0 and offered == fresh_offer ? fresh_kind ! 0 -> offered_kind
+            0 -> fresh_offer
+        }
+    }
+    // Somebody pastes what was copied here. They may stop reading in the middle, which must not end us.
+    hand_over <- {
+        +file = file_in
+        +quiet:u64[4] = [1, 0, 0, 0]
+        +before:u64[4] = 0
+        +s = (13, 13, quiet, before, 8) -> linux.call
+        +at = 0
+        * at < clip_used {
+            +asked:u64[1] = [file | 4 << 32]
+            ? ((7, asked, 1, 1000) -> linux.call) <= 0 { leave }
+            +n = (1, file, clip[at..clip_used], clip_used - at) -> linux.call
+            ? n <= 0 { leave }
+            at + (n -> u64) -> at
+        }
+        +c = (3, file) -> linux.call
+        (13, 13, before, 0, 8) -> linux.call -> s
+    }
+    // For everybody to paste. Desktops only allow it right after a key or a button was pressed.
+    copy <- text {
+        ? text.length > 65536 { fail "this is too much to copy" }
+        text -> clip[0..text.length]
+        text.length -> clip_used
+        ? device == 0 { done }
+        ? source != 0 { (source, 1) -> just }
+        new_id -> source
+        (clips, 0) -> begin
+        source -> put
+        -> end
+        *i : 3 {
+            (source, 0) -> begin
+            (i == 0 ? "text/plain;charset=utf-8" ! i == 1 ? "UTF8_STRING" ! "text/plain") -> put_text
+            -> end
+        }
+        (device, 1) -> begin
+        source -> put
+        input_serial -> put
+        -> end
+        -> send
+    }
+    // What was copied, here or somewhere else. Empty when that is no text.
+    paste -> t:text {
+        ? source == 0 and device != 0 { -> fetch }
+        clip[0..clip_used] -> t
+    }
+    fetch <- {
+        0 -> clip_used
+        ? offered == 0 or offered_kind == 0 { done }
+        +ends:u32[2] = 0
+        ? ((293, ends, 0x80000) -> linux.call) != 0 { done }
+        (offered, 1) -> begin
+        (offered_kind == 3 ? "text/plain;charset=utf-8" ! offered_kind == 2 ? "UTF8_STRING" ! "text/plain") -> put_text
+        -> end
+        (ends[1] -> u64) -> send_file
+        +c = (3, ends[1]) -> linux.call
+        * clip_used < 65536 {
+            // Whoever has it may be stuck
+            +asked:u64[1] = [(ends[0] -> u64) | 1 << 32]
+            ? ((7, asked, 1, 1000) -> linux.call) <= 0 { leave }
+            +n = (0, ends[0], clip[clip_used..], 65536 - clip_used) -> linux.call
+            ? n <= 0 { leave }
+            clip_used + (n -> u64) -> clip_used
+        }
+        (3, ends[0]) -> linux.call -> c
+        // Not half a letter at the end
+        * clip_used > 0 and clip_used == 65536 and clip[clip_used - 1] & 0xC0 == 0x80 { clip_used - 1 -> clip_used }
+    }
+    // What the mouse looks like: 1 is an arrow, 4 a hand, 9 a line between letters
+    look <- want:u64 {
+        ? want == shape { done }
+        want -> shape
+        ? cursor == 0 {
+            ? arrow_is != 0 and pointer != 0 {
+                (pointer, 0) -> begin
+                serial -> put
+                arrow_is -> put
+                0 -> put
+                0 -> put
+                -> end
+                -> send
+            }
+            done
+        }
+        (cursor, 1) -> begin
+        serial -> put
+        want -> put
+        -> end
+        -> send
+    }
+    // The desktop moves the window with the mouse from here on. Some desktops give windows no bar to do that.
+    drag <- {
+        ? top == 0 { done }
+        (top, 5) -> begin
+        seat -> put
+        press_serial -> put
+        -> end
+        -> send
+    }
+    // Drawing. Nothing appears before `show`, and what does not fit is left out.
+    changed <- (up:u64, down:u64) {
+        ? aim_is == the_popup {
+            ? up < pop_first { up -> pop_first }
+            ? down > pop_last { down -> pop_last }
+            done
+        }
+        ? up < first_row { up -> first_row }
+        ? down > last_row { down -> last_row }
+    }
+    clear <- color:u32 { (0, 0, aim_w, aim_h, color) -> box }
+    // These count in the dots of the screen
+    fill <- (left:u64, up:u64, right_is:u64, down:u64, color:u32) {
+        +to_x = right_is < end_x ? right_is ! end_x
+        +from_y = up > begin_y ? up ! begin_y
+        +to_y = down < end_y ? down ! end_y
+        ? left >= to_x or from_y >= to_y { done }
+        *row : from_y..to_y {
+            +start = base + row * stride
+            *i : start + left..start + to_x { color -> pixels[i] }
+        }
+        (from_y, to_y) -> changed
+    }
+    blend <- (x:u64, y:u64, color:u32, much:u32) {
+        ? x >= end_x or y < begin_y or y >= end_y or much == 0 { done }
+        +i = base + y * stride + x
+        +old = pixels[i]
+        +most = much < 255 ? much ! 255
+        +less = 255 - most
+        +r = ((color >> 16 & 255) * most + (old >> 16 & 255) * less) / 255
+        +g = ((color >> 8 & 255) * most + (old >> 8 & 255) * less) / 255
+        +b = ((color & 255) * most + (old & 255) * less) / 255
+        r << 16 | g << 8 | b -> pixels[i]
+        (y, y + 1) -> changed
+    }
+    // A whole row of dots at once, four bytes for each: blue, green, red and nothing. This is what Canary added.
+    lay <- (x:u64, y:u64, dots:text) {
+        ? x >= end_x or y < begin_y or y >= end_y { done }
+        +n = dots.length / 4 < end_x - x ? dots.length / 4 ! end_x - x
+        +start = base + y * stride + x
+        *i : n { (dots[i * 4] -> u32) | (dots[i * 4 + 1] -> u32) << 8 | (dots[i * 4 + 2] -> u32) << 16 | (dots[i * 4 + 3] -> u32) << 24 -> pixels[start + i] }
+        (y, y + 1) -> changed
+    }
+    box <- (x:u64, y:u64, w:u64, h:u64, color:u32) {
+        ? x >= aim_w or y >= aim_h { done }
+        +last = w < aim_w - x ? x + w ! aim_w
+        +down = h < aim_h - y ? y + h ! aim_h
+        (x -> dots_for, y + origin -> dots_for, last -> dots_for, down + origin -> dots_for, color) -> fill
+    }
+    frame <- (x:u64, y:u64, w:u64, h:u64, color:u32) {
+        ? w == 0 or h == 0 { done }
+        // Every side is as thick as the others
+        +thick = scale / 120
+        +left = x -> dots_for
+        +up = y + origin -> dots_for
+        +right_is = x + w -> dots_for
+        +down = y + h + origin -> dots_for
+        (left, up, right_is, up + thick, color) -> fill
+        (left, down - thick, right_is, down, color) -> fill
+        (left, up, left + thick, down, color) -> fill
+        (right_is - thick, up, right_is, down, color) -> fill
+    }
+    dot <- (x:u64, y:u64, color:u32) { (x, y, 1, 1, color) -> box }
+    color_at <- (x:u64, y:u64) -> color:u32 { x < aim_w and y < aim_h ? pixels[base + (y + origin -> dots_for) * stride + (x -> dots_for)] ! 0 -> color }
+    // Mixes a color in, 255 is all of it
+    mix <- (x:u64, y:u64, color:u32, much:u32) {
+        ? x >= aim_w or y >= aim_h or much == 0 { done }
+        *row : (y + origin -> dots_for)..(y + 1 + origin -> dots_for) { *i : (x -> dots_for)..(x + 1 -> dots_for) { (i, row, color, much) -> blend } }
+    }
+    // A line with soft edges
+    line <- (from_x:f64, from_y:f64, to_x:f64, to_y:f64, thick:f64, color:u32) {
+        +by = (scale -> f64) / 120
+        +down = origin -> f64
+        +x0 = from_x * by
+        +y0 = (from_y + down) * by
+        +x1 = to_x * by
+        +y1 = (to_y + down) * by
+        +dx = x1 - x0
+        +dy = y1 - y0
+        +long = dx * dx + dy * dy
+        +half = thick * by / 2
+        +west = (x0 < x1 ? x0 ! x1) - half - 1
+        +east = (x0 > x1 ? x0 ! x1) + half + 2
+        +north = (y0 < y1 ? y0 ! y1) - half - 1
+        +south = (y0 > y1 ? y0 ! y1) + half + 2
+        *y : (north -> u64)..(south -> u64) {
+            ? y >= end_y { leave }
+            *x : (west -> u64)..(east -> u64) {
+                ? x >= end_x { leave }
+                +px = (x -> f64) + 0.5 - x0
+                +py = (y -> f64) + 0.5 - y0
+                +along = long == 0 ? 0.0 ! (px * dx + py * dy) / long
+                +t = along < 0 ? 0.0 ! along > 1 ? 1.0 ! along
+                +ex = px - dx * t
+                +ey = py - dy * t
+                +far = half + 0.5 - (ex * ex + ey * ey).root
+                ? far > 0 { (x, y, color, (far > 1 ? 255.0 ! far * 255) -> u32) -> blend }
+            }
+        }
+    }
+    circle <- (x:f64, y:f64, r:f64, color:u32) { (x, y, x, y, r * 2, color) -> line }
+    // A box with round corners
+    round <- (x:u64, y:u64, w:u64, h:u64, r:u64, color:u32) {
+        +left = x -> dots_for
+        +up = y + origin -> dots_for
+        +right_is = x + w -> dots_for
+        +down = y + h + origin -> dots_for
+        +most = (right_is - left < down - up ? right_is - left ! down - up) / 2
+        +want = r -> dots_for
+        +c = want < most ? want ! most
+        (left + c, up, right_is - c, down, color) -> fill
+        (left, up + c, left + c, down - c, color) -> fill
+        (right_is - c, up + c, right_is, down - c, color) -> fill
+        *row : c { *i : c {
+                +dx = (c - i -> f64) - 0.5
+                +dy = (c - row -> f64) - 0.5
+                +far = (c -> f64) + 0.5 - (dx * dx + dy * dy).root
+                ? far <= 0 { next }
+                +much = (far > 1 ? 255.0 ! far * 255) -> u32
+                (left + i, up + row, color, much) -> blend
+                (right_is - 1 - i, up + row, color, much) -> blend
+                (left + i, down - 1 - row, color, much) -> blend
+                (right_is - 1 - i, down - 1 - row, color, much) -> blend
+        } }
+    }
+    // Text with its upper left corner at x and y. The size is small, normal or big from letters.
+    write <- (x:u64, y:u64, size:u64, color:u32, text) {
+        +at = x * 64
+        +i = 0
+        +line_top = (y + origin -> dots_for) -> i64
+        * i < text.length {
+            // Some letters are several bytes long
+            +c:u64 = text[i]
+            +more = c < 0x80 ? 0 ! c < 0xE0 ? 1 ! c < 0xF0 ? 2 ! 3
+            ? more > 0 {
+                c & (0x3F >> more) -> c
+                *k : more { ? i + 1 + k < text.length { c << 6 | text[i + 1 + k] & 0x3F -> c } }
+            }
+            i + 1 + more -> i
+            ? size > 2 { next }
+            +l = letters[size * per_size + (c -> glyph)]
+            ? scale != 120 {
+                +d = (size, c -> glyph) -> sharp.take
+                +left = (((at * scale + 3840) / 7680) -> i64) + d.left
+                +top_is = line_top + d.top
+                *row : d.high {
+                    +py = top_is + (row -> i64)
+                    ? py < 0 { next }
+                    +strong = (d, row) -> sharp.row
+                    *k : d.wide {
+                        +px = left + (k -> i64)
+                        ? strong[k] > 0 and px >= 0 { (px -> u64, py -> u64, color, strong[k]) -> blend }
+                    }
+                }
+                at + l.step -> at
+                next
+            }
+            +px0 = ((at + 32) / 64 -> i64) + l.left
+            +py0 = line_top + l.top
+            *row : l.high { *k : l.wide {
+                    +much:u32 = dots[l.start + row * l.wide + k] - '0'
+                    +px = px0 + (k -> i64)
+                    +py = py0 + (row -> i64)
+                    ? much > 0 and px >= 0 and py >= 0 { (px -> u64, py -> u64, color, much * 255 / 43) -> blend }
+            } }
+            at + l.step -> at
+        }
+    }
+    // How wide a text gets
+    width <- (size:u64, text) -> w:u64 {
+        +sum = 0
+        +i = 0
+        * i < text.length and size < 3 {
+            +c:u64 = text[i]
+            +more = c < 0x80 ? 0 ! c < 0xE0 ? 1 ! c < 0xF0 ? 2 ! 3
+            ? more > 0 {
+                c & (0x3F >> more) -> c
+                *k : more { ? i + 1 + k < text.length { c << 6 | text[i + 1 + k] & 0x3F -> c } }
+            }
+            i + 1 + more -> i
+            sum + letters[size * per_size + (c -> glyph)].step -> sum
+        }
+        (sum + 63) / 64 -> w
+    }
+    // How high a line of text is
+    height <- size:u64 -> h:u64 { size < 3 ? heights[size].line ! 0 -> h }
+    middle <- (x:u64, w:u64, y:u64, size:u64, color:u32, text) {
+        +long = (size, text) -> width
+        (x + (long < w ? (w - long) / 2 ! 0), y, size, color, text) -> write
+    }
+    right <- (x:u64, y:u64, size:u64, color:u32, text) {
+        +long = (size, text) -> width
+        (long < x ? x - long ! 0, y, size, color, text) -> write
+    }
+}
