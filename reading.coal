@@ -1,0 +1,124 @@
+// Reading what the system says about itself: small files in /proc and /sys, and the numbers in them
+
+// The numbers of one line. What is no number counts as 0, so every number stays at its place.
+Row = (many:u64, n:u64[32])
+
+numbers <- text -> r:Row {
+    +row:Row = 0
+    +sum = 0
+    +inside = false
+    +good = true
+    *i : text.length + 1 {
+        +c:u8 = i < text.length ? text[i] ! ' '
+        ? c == ' ' or c == '\t' or c == '\n' {
+            ? inside {
+                ? row.many == 32 { leave }
+                good ? sum ! 0 -> row.n[row.many]
+                row.many + 1 -> row.many
+            }
+            false -> inside
+            true -> good
+            0 -> sum
+            next
+        }
+        true -> inside
+        ? c >= '0' and c <= '9' { sum * 10 + c - '0' -> sum } ! { false -> good }
+    }
+    row -> r
+}
+
+// Where the line that starts at `from` ends
+line_end <- (text, from:u64) -> to:u64 {
+    from -> to
+    * to < text.length and text[to] != '\n' { to + 1 -> to }
+}
+
+// Not more than `most` bytes of it, and no half letters
+cut <- (text, most:u64) -> t:text {
+    +n = text.length < most ? text.length ! most
+    ? n < text.length { * n > 0 and text[n] & 0xC0 == 0x80 { n - 1 -> n } }
+    text[0..n] -> t
+}
+
+// What stands behind the last / of the first word
+program_name <- text -> t:text {
+    +from = 0
+    +to = 0
+    * to < text.length and text[to] != 0 and text[to] != ' ' {
+        to + 1 -> to
+        ? text[to - 1] == '/' { to -> from }
+    }
+    text[from..to] -> t
+}
+
+// Whole files of the system. What comes back stays until the next one is read, and is empty when there is nothing to read.
+#Peek(linux) {
+    +name:u8[512] = 0
+    +bytes:u8[65536] = 0
+    +facts:u8[256] = 0
+
+    call_it <- text {
+        +short = (text, 511) -> cut
+        short -> name[0..]
+        0 -> name[short.length]
+    }
+    read <- path:text -> t:text {
+        path -> call_it
+        +used = 0
+        +fd = (2, name[0..], 0x80000) -> linux.call
+        ? fd >= 0 {
+            * used < 65536 {
+                +n = (0, fd, bytes[used..], 65536 - used) -> linux.call
+                ? n <= 0 { leave }
+                used + (n -> u64) -> used
+            }
+            +r = (3, fd) -> linux.call
+        }
+        bytes[0..used] -> t
+    }
+    has <- path:text -> yes:bool {
+        path -> call_it
+        +r = (21, name[0..], 0) -> linux.call
+        r == 0 -> yes
+    }
+    // Who it belongs to
+    owner <- path:text -> id:u64 {
+        path -> call_it
+        +r = (4, name[0..], facts[0..]) -> linux.call
+        r < 0 ? 0 ! facts[28] + ((facts[29] -> u64) << 8) + ((facts[30] -> u64) << 16) + ((facts[31] -> u64) << 24) -> id
+    }
+    // Free and all bytes of the disk this lies on
+    eight <- at:u64 -> n:u64 {
+        0 -> n
+        *i : 8 { n | (facts[at + i] -> u64) << i * 8 -> n }
+    }
+    free <- path:text -> n:u64 {
+        path -> call_it
+        +r = (137, name[0..], facts[0..]) -> linux.call
+        r < 0 ? 0 ! (32 -> eight) * (8 -> eight) -> n
+    }
+    size -> n:u64 { (16 -> eight) * (8 -> eight) -> n }
+}
+
+test "numbers keep their places" {
+    +r = "  wlo1: 117  6\t99 x7\n" -> numbers
+    must r.many == 5
+    must r.n[0] == 0 and r.n[1] == 117 and r.n[2] == 6 and r.n[3] == 99 and r.n[4] == 0
+    must ("" -> numbers).many == 0
+}
+
+test "lines, names and cutting" {
+    must (("ab\ncd", 0) -> line_end) == 2
+    must (("ab\ncd", 3) -> line_end) == 5
+    must ("/usr/lib/fire fox" -> program_name) == "fire"
+    must ("plasma\0--x/y" -> program_name) == "plasma"
+    must (("hä", 2) -> cut) == "h"
+}
+
+test "files of the system" {
+    +peek = Peek(linux)
+    must ("/proc/self/stat" -> peek.read).length > 20
+    must ("/there/is/nothing" -> peek.read).length == 0
+    must ("/proc" -> peek.has) and not ("/there" -> peek.has)
+    must ("/" -> peek.free) <= peek.size
+}

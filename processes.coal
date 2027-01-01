@@ -1,0 +1,268 @@
+// What is running: a table that is read again every second, and what can be done with the things in it
+<- data { List }
+<- os { Folder }
+<- reading { Peek, Row, numbers, line_end, cut, program_name }
+<- text { lower, starts }
+
+most = 4096
+by_name = 0
+by_number = 1
+by_user = 2
+by_cpu = 3
+by_memory = 4
+by_disk = 5
+
+// `start` is when it began: numbers are used again, so only both together say who it is.
+// cpu is in tenths of a percent of the whole computer, memory in KB, disk in bytes a second.
+Process = (id:u64, start:u64, user:u64, ticks:u64, cpu:u64, memory:u64, moved:u64, disk:u64, threads:u64, state:u8, readable:bool, kernel:bool, name:note[32])
+Facts = (state:u8, ticks:u64, threads:u64, start:u64, kernel:bool)
+Key = (a:u64, b:u64, at:u64)
+User = (id:u64, name:note[32])
+
+// The name in /proc/N/stat stands in brackets, and can have brackets and spaces itself
+name_end <- text -> at:u64 {
+    0 -> at
+    *i : text.length { ? text[i] == ')' { i -> at } }
+}
+name_in <- text -> t:text {
+    +from = 0
+    * from < text.length and text[from] != '(' { from + 1 -> from }
+    +to = text -> name_end
+    from < to ? text[from + 1..to] ! text[0..0] -> t
+}
+facts_in <- text -> f:Facts {
+    +at = text -> name_end
+    ? at + 3 > text.length {
+        +none:Facts = 0
+        none -> f
+        done
+    }
+    +r = text[at + 2..] -> numbers
+    (text[at + 2], r.n[11] + r.n[12], r.n[17], r.n[19], r.n[6] & 0x200000 != 0) -> f
+}
+
+// The first eight letters as a number, so that names can be sorted like numbers
+letters_at <- (text, from:u64) -> n:u64 {
+    0 -> n
+    *i : from..from + 8 { n << 8 | (i < text.length ? (text[i] -> lower) ! 0) -> n }
+}
+holds <- (text, small:text) -> yes:bool {
+    small.length == 0 -> yes
+    ? small.length > text.length { done }
+    *i : text.length - small.length + 1 {
+        +same = true
+        *k : small.length {
+            ? (text[i + k] -> lower) != (small[k] -> lower) {
+                false -> same
+                leave
+            }
+        }
+        ? same {
+            true -> yes
+            done
+        }
+    }
+}
+
+#Processes(linux, peek) {
+    +folder = Folder(linux)
+    // Two tables: the one from a second ago and the one of now, both in the order of their numbers
+    +table:Process[8192] = 0
+    +now:u64 = 0
+    +before:u64 = 0
+    +many:u64 = 0
+    +many_before:u64 = 0
+    +all_threads:u64 = 0
+    +order = List[most, Key]()
+    +users = List[256, User]()
+    +me:u64 = ((102, 0) -> linux.call) -> u64
+    +line:note[1024] = ""
+
+    know_users <- {
+        +file = "/etc/passwd" -> peek.read
+        +from = 0
+        * from < file.length {
+            +to = (file, from) -> line_end
+            +one = file[from..to]
+            to + 1 -> from
+            +a = 0
+            * a < one.length and one[a] != ':' { a + 1 -> a }
+            +b = a + 1
+            * b < one.length and one[b] != ':' { b + 1 -> b }
+            +id = 0
+            *i : b + 1..one.length {
+                ? one[i] < '0' or one[i] > '9' { leave }
+                id * 10 + one[i] - '0' -> id
+            }
+            ? users.room > 0 { (id, (one[0..a], 32) -> cut) -> users }
+        }
+    }
+    user_name <- id:u64 -> t:text {
+        "" -> line
+        *i : users.count { ? users[i].id == id { users[i].name -> line } }
+        ? line.length == 0 { "\(id)" -> line }
+        line -> t
+    }
+
+    // Reads everything again. `ticks` is how much time all cores had together since the last time, `ms` how long ago that was.
+    look <- (ticks:u64, ms:u64) {
+        now -> before
+        many -> many_before
+        most - now -> now
+        0 -> many
+        0 -> all_threads
+        +old = 0
+        "/proc" -> folder.open
+        * folder.next {
+            ? many == most { next }
+            +id = 0
+            +good = true
+            *b : folder.name { ? b >= '0' and b <= '9' { id * 10 + b - '0' -> id } ! { false -> good } }
+            ? not good { next }
+            +stat = "/proc/\(id)/stat" -> peek.read
+            // It ended in the meantime
+            ? stat.length == 0 { next }
+            +f = stat -> facts_in
+            +p:Process = 0
+            id -> p.id
+            f.start -> p.start
+            f.ticks -> p.ticks
+            f.threads -> p.threads
+            f.state -> p.state
+            f.kernel -> p.kernel
+            (stat -> name_in, 32) -> cut -> p.name
+            all_threads + f.threads -> all_threads
+
+            * old < many_before and table[before + old].id < id { old + 1 -> old }
+            +known = old < many_before and table[before + old].id == id and table[before + old].start == f.start
+            +was:Process = 0
+            ? known {
+                table[before + old] -> was
+                was.user -> p.user
+                ? ticks > 0 and p.ticks > was.ticks { (p.ticks - was.ticks) * 1000 / ticks -> p.cpu }
+                ? p.cpu > 1000 { 1000 -> p.cpu }
+            } ! { "/proc/\(id)" -> peek.owner -> p.user }
+            // Linux keeps only 15 letters of a name
+            ? p.name.length == 15 and not p.kernel {
+                ? known and was.name.length > 15 { was.name -> p.name }
+                ! ? not known {
+                    +long = ("/proc/\(id)/cmdline" -> peek.read) -> program_name
+                    ? (long, p.name) -> starts { (long, 32) -> cut -> p.name }
+                }
+            }
+            ? not p.kernel {
+                // What belongs to it alone, without what it shares with others
+                +m = ("/proc/\(id)/statm" -> peek.read) -> numbers
+                (m.n[1] > m.n[2] ? m.n[1] - m.n[2] ! 0) * 4 -> p.memory
+                ? not known or was.readable {
+                    +io = "/proc/\(id)/io" -> peek.read
+                    io.length > 0 -> p.readable
+                    // rchar: 1 wchar: 1 syscr: 1 syscw: 1 read_bytes: 1 write_bytes: 1
+                    +n = io -> numbers
+                    n.n[9] + n.n[11] -> p.moved
+                    ? known and ms > 0 and p.moved > was.moved { (p.moved - was.moved) * 1000 / ms -> p.disk }
+                }
+            }
+            p -> table[now + many]
+            many + 1 -> many
+        }
+    }
+
+    // Who is shown, and in which order. The numbers of `shown` stay the same until this is said again.
+    arrange <- (by:u64, down:bool, words:text, only_mine:bool) {
+        -> order.clear
+        *i : many {
+            +p = table[now + i]
+            ? only_mine and p.user != me { next }
+            ? not ((p.name, words) -> holds) and not (("\(p.id)", words) -> starts) { next }
+            +a = by == by_name ? (p.name, 0) -> letters_at ! by == by_number ? p.id ! by == by_user ? p.user ! by == by_cpu ? p.cpu ! by == by_memory ? p.memory ! p.disk
+            // Those that are the same: the next letters, or whoever takes more memory
+            +b = by == by_name ? (p.name, 8) -> letters_at ! p.memory ^ 0xFFFFFFFFFFFFFFFF
+            ? down {
+                a ^ 0xFFFFFFFFFFFFFFFF -> a
+                ? by == by_name { b ^ 0xFFFFFFFFFFFFFFFF -> b }
+            }
+            (a, b, i) -> order
+        }
+        -> order.sort
+    }
+    count -> n:u64 { order.count -> n }
+    at <- i:u64 -> p:Process { table[now + order[i].at] -> p }
+    // At which place this one is shown
+    place <- (id:u64, start:u64) -> i:u64 {
+        *k : order.count {
+            +p = table[now + order[k].at]
+            ? p.id == id and p.start == start {
+                k -> i
+                done
+            }
+        }
+        fail "it is not shown"
+    }
+    // Whether it is still there, shown or not
+    lives <- (id:u64, start:u64) -> yes:bool {
+        false -> yes
+        *i : many {
+            ? table[now + i].id == id and table[now + i].start == start {
+                true -> yes
+                done
+            }
+        }
+    }
+    running -> n:u64 { many -> n }
+    threads -> n:u64 { all_threads -> n }
+
+    // How it was started
+    command <- id:u64 -> t:text {
+        +all = "/proc/\(id)/cmdline" -> peek.read
+        +n = all.length < 1024 ? all.length ! 1024
+        +room:u8[1024] = ' '
+        *i : n { all[i] < ' ' ? ' ' ! all[i] -> room[i] }
+        * n > 0 and room[n - 1] == ' ' { n - 1 -> n }
+        room[0..n] -> line
+        line -> t
+    }
+    // 15 asks it to end, 9 ends it, 19 pauses it, 18 lets it go on
+    signal <- (id:u64, start:u64, what:u64) {
+        // The number may belong to somebody else by now
+        +f = ("/proc/\(id)/stat" -> peek.read) -> facts_in
+        ? f.start != start { fail "it has already ended" }
+        +r = (62, id, what) -> linux.call
+        ? r == -1 { fail "it belongs to somebody else, so you may not do that" }
+        ? r == -3 { fail "it has already ended" }
+        ? r < 0 { fail "Linux does not allow that" }
+    }
+}
+
+test "a name with brackets and spaces" {
+    +t = "42 (a) b (c)) S 1 2 3 4 5 2097152 7 8 9 10 11 12 13 14 15 16 17 18 99 20 21"
+    must (t -> name_in) == "a) b (c)"
+    +f = t -> facts_in
+    must f.state == 'S' and f.ticks == 23 and f.threads == 17 and f.start == 99 and f.kernel
+    must ("" -> facts_in).start == 0
+}
+
+test "searching does not care about big letters" {
+    must ("Firefox", "fire") -> holds
+    must ("plasmashell", "SHELL") -> holds
+    must ("x", "") -> holds
+    must not (("code", "coda") -> holds)
+}
+
+test "this test is running" {
+    +peek = Peek(linux)
+    +all = Processes(linux, peek)
+    (0, 0) -> all.look
+    (100, 100) -> all.look
+    +me = ((39, 0) -> linux.call) -> u64
+    (by_number, false, "\(me)", true) -> all.arrange
+    must all.count > 0 and all[0].id == me
+    (by_memory, true, "", false) -> all.arrange
+    must all.count == all.running and all[0].memory >= all[1].memory
+    (by_name, false, "", false) -> all.arrange
+    must ((all[0].name, 0) -> letters_at) <= ((all[1].name, 0) -> letters_at)
+    // A wrong start is somebody else, and is left alone
+    +safe = false
+    (me, 1, 9) -> all.signal ! { true -> safe }
+    must safe
+}

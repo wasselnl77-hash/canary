@@ -1,0 +1,277 @@
+// The whole computer: processor, memory, disks, network and graphics, now and during the last minute
+<- os { Folder }
+<- reading { Peek, Row, numbers, line_end, cut }
+<- text { starts, trim }
+
+// How many seconds are remembered
+minute = 60
+most_cores = 64
+
+// What is remembered, one row for each. Parts are in tenths of a percent, the others in bytes a second.
+cpu_row = 0
+memory_row = 1
+read_row = 2
+write_row = 3
+down_row = 4
+up_row = 5
+gpu_row = 6
+rows = 7
+
+// How much there was of it since the last time, in a second
+per_second <- (new:u64, old:u64, ms:u64) = new > old and ms > 0 ? (new - old) * 1000 / ms ! 0
+part_of <- (x:u64, all:u64) = all == 0 ? 0 ! x >= all ? 1000 ! x * 1000 / all
+
+// The number behind a name like "MemFree:", 0 when it is not there
+value_of <- (text, name:text) -> n:u64 {
+    0 -> n
+    +from = 0
+    * from < text.length {
+        +to = (text, from) -> line_end
+        ? (text[from..to], name) -> starts {
+            (text[from + name.length..to] -> numbers).n[0] -> n
+            done
+        }
+        to + 1 -> from
+    }
+}
+
+#Computer(linux, peek) {
+    +folder = Folder(linux)
+    +past:u64[420] = 0
+    // Goes around: the newest one takes the place of the oldest
+    +second:u64 = 0
+    +times:u64 = 0
+
+    +busy_was:u64[65] = 0
+    +all_was:u64[65] = 0
+    +part:u64[65] = 0
+    +many_cores:u64 = 0
+    +ticks_passed:u64 = 0
+    +name_is:note[64] = ""
+    +heat_file:note[64] = ""
+
+    +memory_all:u64 = 0
+    +memory_free:u64 = 0
+    +memory_cached:u64 = 0
+    +swap_all:u64 = 0
+    +swap_free:u64 = 0
+
+    +read_was:u64 = 0
+    +write_was:u64 = 0
+    +work_was:u64 = 0
+    +active_part:u64 = 0
+    +disk_is:note[64] = ""
+
+    +down_was:u64 = 0
+    +up_was:u64 = 0
+    +net_is:note[32] = ""
+
+    +gpu_folder:note[64] = ""
+
+    // What never changes
+    meet <- {
+        +info = "/proc/cpuinfo" -> peek.read
+        +from = 0
+        * from < info.length {
+            +to = (info, from) -> line_end
+            ? (info[from..to], "model name") -> starts {
+                +at = from
+                * at < to and info[at] != ':' { at + 1 -> at }
+                ? at < to { ((info[at + 1..to] -> trim), 64) -> cut -> name_is }
+                leave
+            }
+            to + 1 -> from
+        }
+        *i : 16 {
+            +kind = "/sys/class/hwmon/hwmon\(i)/name" -> peek.read
+            ? ((kind, "k10temp") -> starts) or ((kind, "coretemp") -> starts) or ((kind, "cpu_thermal") -> starts) { "/sys/class/hwmon/hwmon\(i)/temp1_input" -> heat_file }
+        }
+        *i : 8 {
+            ? gpu_folder.length == 0 and ("/sys/class/drm/card\(i)/device/gpu_busy_percent" -> peek.has) { "/sys/class/drm/card\(i)/device" -> gpu_folder }
+        }
+    }
+    remember <- (row:u64, x:u64) {
+        x -> past[row * minute + second]
+    }
+
+    look_cores <- {
+        +stat = "/proc/stat" -> peek.read
+        +from = 0
+        +which = 0
+        // The first line is all of them together
+        * from < stat.length and which <= most_cores {
+            +to = (stat, from) -> line_end
+            ? not ((stat[from..to], "cpu") -> starts) { leave }
+            +r = stat[from..to] -> numbers
+            +all = 0
+            *i : 1..9 { all + r.n[i] -> all }
+            // Waiting for a disk is no work
+            +busy = all - r.n[4] - r.n[5]
+            +passed = all > all_was[which] ? all - all_was[which] ! 0
+            ? which == 0 { passed -> ticks_passed }
+            (busy > busy_was[which] ? busy - busy_was[which] ! 0, passed) -> part_of -> part[which]
+            busy -> busy_was[which]
+            all -> all_was[which]
+            which + 1 -> which
+            to + 1 -> from
+        }
+        which > 0 ? which - 1 ! 0 -> many_cores
+    }
+    look_memory <- {
+        +info = "/proc/meminfo" -> peek.read
+        (info, "MemTotal:") -> value_of -> memory_all
+        (info, "MemAvailable:") -> value_of -> memory_free
+        (info, "Cached:") -> value_of -> memory_cached
+        (info, "SwapTotal:") -> value_of -> swap_all
+        (info, "SwapFree:") -> value_of -> swap_free
+    }
+    look_disks <- ms:u64 {
+        +read = 0
+        +written = 0
+        +work = 0
+        "/sys/block" -> folder.open ! { done }
+        * folder.next {
+            ? folder.name.length > 30 { next }
+            // Only real ones, not what is made of files or memory
+            ? not ("/sys/block/\(folder.name)/device" -> peek.has) { next }
+            +r = ("/sys/block/\(folder.name)/stat" -> peek.read) -> numbers
+            ? r.n[2] + r.n[6] == 0 { next }
+            read + r.n[2] * 512 -> read
+            written + r.n[6] * 512 -> written
+            r.n[9] > work ? r.n[9] ! work -> work
+            ? disk_is.length == 0 { (("/sys/block/\(folder.name)/device/model" -> peek.read) -> trim, 64) -> cut -> disk_is }
+        }
+        (read_row, (read, read_was, ms) -> per_second) -> remember
+        (write_row, (written, write_was, ms) -> per_second) -> remember
+        (work > work_was ? work - work_was ! 0, ms) -> part_of -> active_part
+        read -> read_was
+        written -> write_was
+        work -> work_was
+    }
+    look_network <- ms:u64 {
+        +down = 0
+        +up = 0
+        +best = 0
+        +from = 0
+        // `peek` can only remember one file, and others are needed on the way
+        +file:note[8192] = ("/proc/net/dev" -> peek.read, 8192) -> cut
+        * from < file.length {
+            +to = (file, from) -> line_end
+            +one = file[from..to]
+            to + 1 -> from
+            +a = 0
+            * a < one.length and one[a] == ' ' { a + 1 -> a }
+            +b = a
+            * b < one.length and one[b] != ':' { b + 1 -> b }
+            ? b == one.length or b - a > 30 { next }
+            // No tunnels and bridges: what goes through them also goes through a real one
+            ? not ("/sys/class/net/\(one[a..b])/device" -> peek.has) { next }
+            +r = one[b + 1..] -> numbers
+            down + r.n[0] -> down
+            up + r.n[8] -> up
+            ? r.n[0] >= best {
+                r.n[0] -> best
+                one[a..b] -> net_is
+            }
+        }
+        (down_row, (down, down_was, ms) -> per_second) -> remember
+        (up_row, (up, up_was, ms) -> per_second) -> remember
+        down -> down_was
+        up -> up_was
+    }
+
+    // Reads everything again. The first time only says where to count from.
+    look <- ms:u64 {
+        (second + 1) % minute -> second
+        -> look_cores
+        -> look_memory
+        (cpu_row, part[0]) -> remember
+        (memory_row, (memory_all - memory_free, memory_all) -> part_of) -> remember
+        ms -> look_disks
+        ms -> look_network
+        ? gpu_folder.length > 0 { (gpu_row, (("\(gpu_folder)/gpu_busy_percent" -> peek.read) -> numbers).n[0] * 10) -> remember }
+        ? times == 0 {
+            // Since the start of the computer is not what anybody means by now
+            *i : 420 { 0 -> past[i] }
+            0 -> active_part
+        }
+        times < minute ? times + 1 ! minute -> times
+    }
+
+    // `ago` seconds ago, 0 is now
+    was <- (row:u64, ago:u64) -> x:u64 { past[row * minute + (second + minute - ago) % minute] -> x }
+    now <- row:u64 -> x:u64 { past[row * minute + second] -> x }
+    // How many of them were really seen
+    seen -> n:u64 { times > 0 ? times - 1 ! 0 -> n }
+    highest <- row:u64 -> x:u64 {
+        0 -> x
+        +most = 0
+        *i : minute { past[row * minute + i] > most ? past[row * minute + i] ! most -> most }
+        most -> x
+    }
+
+    ticks -> n:u64 { ticks_passed -> n }
+    cores -> n:u64 { many_cores -> n }
+    core <- i:u64 -> x:u64 { part[i + 1] -> x }
+    processor -> t:text { name_is -> t }
+    // Of all cores together, in MHz
+    speed -> n:u64 {
+        +sum = 0
+        *i : many_cores { sum + (("/sys/devices/system/cpu/cpu\(i)/cpufreq/scaling_cur_freq" -> peek.read) -> numbers).n[0] -> sum }
+        many_cores == 0 ? 0 ! sum / many_cores / 1000 -> n
+    }
+    // In degrees, 0 when nobody knows
+    heat -> n:u64 { heat_file.length == 0 ? 0 ! ((heat_file -> peek.read) -> numbers).n[0] / 1000 -> n }
+    // In seconds
+    awake -> n:u64 {
+        +sum = 0
+        *b : "/proc/uptime" -> peek.read {
+            ? b < '0' or b > '9' { leave }
+            sum * 10 + b - '0' -> sum
+        }
+        sum -> n
+    }
+
+    // In KB
+    memory -> n:u64 { memory_all -> n }
+    available -> n:u64 { memory_free -> n }
+    cached -> n:u64 { memory_cached -> n }
+    swap -> n:u64 { swap_all -> n }
+    swapped -> n:u64 { swap_all - swap_free -> n }
+
+    disk -> t:text { disk_is -> t }
+    active -> n:u64 { active_part -> n }
+    network -> t:text { net_is -> t }
+    received -> n:u64 { down_was -> n }
+    sent -> n:u64 { up_was -> n }
+
+    has_gpu -> yes:bool { gpu_folder.length > 0 -> yes }
+    gpu_memory -> n:u64 { (("\(gpu_folder)/mem_info_vram_total" -> peek.read) -> numbers).n[0] -> n }
+    gpu_used -> n:u64 { (("\(gpu_folder)/mem_info_vram_used" -> peek.read) -> numbers).n[0] -> n }
+}
+
+test "values by their names" {
+    +t = "MemTotal:  7329552 kB\nMemFree: 12 kB\nCached: 5 kB\n"
+    must ((t, "MemTotal:") -> value_of) == 7329552
+    must ((t, "Cached:") -> value_of) == 5
+    must ((t, "SwapFree:") -> value_of) == 0
+}
+
+test "parts and seconds" {
+    must ((1, 4) -> part_of) == 250 and ((5, 4) -> part_of) == 1000 and ((5, 0) -> part_of) == 0
+    must ((3000, 1000, 500) -> per_second) == 4000
+    must ((1, 2, 500) -> per_second) == 0 and ((2, 1, 0) -> per_second) == 0
+}
+
+test "this computer" {
+    +peek = Peek(linux)
+    +c = Computer(linux, peek)
+    -> c.meet
+    0 -> c.look
+    must c.seen == 0 and (read_row -> c.now) == 0
+    1000 -> c.look
+    must c.seen == 1 and c.cores > 0 and c.memory > c.available
+    must (cpu_row -> c.now) <= 1000 and (memory_row -> c.now) > 0
+    must (memory_row -> c.highest) >= (memory_row -> c.now)
+    must c.awake > 0
+}

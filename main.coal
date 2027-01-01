@@ -1,0 +1,369 @@
+// Canary, a task manager: what is running, what it takes, and a way to end it
+<- computer { Computer, part_of, cpu_row, memory_row, read_row, write_row, down_row, up_row, gpu_row }
+<- io { Out }
+<- letters { small, normal, big }
+<- looks { Say, Pen, mixed, warmth, round_above, most_w, most_h, back, lit, edge, front, quiet, canary, bar_h, head_h, row_h, foot_h, slide_w }
+<- num { min, max }
+<- processes { Processes, by_name, by_number, by_user, by_cpu, by_memory }
+<- reading { Peek }
+<- ui { Ui }
+<- window { Window, pressed, turned, key, esc_key, up_key, down_key, page_up_key, page_down_key, home_key, end_key, delete_key }
+
+columns = 6
+widths = [0, 74, 110, 78, 96, 96]
+column_names = ["Name", "PID", "User", "CPU", "Memory", "Disk"]
+
+tile_w = 208
+tile_h = 68
+tile_names = ["CPU", "Memory", "Disk", "Network", "Graphics"]
+rows_of = [cpu_row, memory_row, read_row, down_row, gpu_row]
+
+ask_to_end = 15
+force_to_end = 9
+pause_it = 19
+go_on = 18
+
+#Main(linux) {
+    +errors = Out(linux @ 2)
+    +peek = Peek(linux)
+    +computer = Computer(linux, peek)
+    +all = Processes(linux, peek)
+    +say = Say()
+    -> computer.meet
+    -> all.know_users
+
+    +window = Window[most_w, most_h](linux)
+    (920, 640) -> window.resizable
+    (800, 500) -> window.smallest
+    "canary" -> window.app
+    "Canary" -> window.open ! why {
+        "\(why)\n" -> errors
+        !! 1
+    }
+    +ui = Ui(window)
+    (back, front, quiet, edge, lit) -> ui.colors
+    +pen = Pen(window, computer)
+
+    // Two looks shortly after each other, so there is something to show from the start
+    0 -> computer.look
+    (0, 0) -> all.look
+    +last = window.ms
+    +due = last + 300
+
+    +home:note[256] = linux.env["HOME"] ! "/"
+    +page = 0
+    +sorted_by = by_cpu
+    +down = true
+    +words:note[64] = ""
+    +only_mine = 0
+    +top = 0
+    // The one that was clicked, and the one that was asked to end
+    +chosen = 0
+    +chosen_start = 0
+    +chosen_name:note[32] = ""
+    +chosen_state:u8 = 0
+    +chosen_command:note[1024] = ""
+    +asked = 0
+    +asked_start = 0
+    +news:note[200] = ""
+    +news_until = 0
+    +tile = 0
+    (sorted_by, down, words, false) -> all.arrange
+
+    * (window.ms < due ? due - window.ms ! 1) -> ui.next_within {
+        +ms = window.ms
+        ? ms >= due {
+            ms - last -> computer.look
+            (computer.ticks, ms - last) -> all.look
+            (sorted_by, down, words, only_mine == 1) -> all.arrange
+            ms -> last
+            ms + 1000 -> due
+        }
+        +e = ui.event
+        +wide = window.wide_now
+        +high = window.high_now
+        +wish = 0
+        -> ui.clear
+
+        // The bar at the top
+        *i : 2 {
+            +x = 16 + i * 116
+            +name = i == 0 ? "Processes" ! "Performance"
+            ? (x, 8, 104, 36, 4) -> ui.spot { i -> page }
+            (x, 104, 16, normal, page == i ? front ! ((x, 8) -> ui.is_hot) ? front ! quiet, name) -> window.middle
+        }
+        (0, bar_h - 1, wide, 1, edge) -> window.box
+        (16 + page * 116, bar_h - 3, 104, 3, canary) -> window.box
+
+        ? page == 0 {
+            +search_x = wide - 216
+            +old:note[64] = words
+            (search_x, 9, 200, words, 60) -> ui.field -> words
+            +searching = (search_x, 9) -> ui.has_focus
+            ? words.length == 0 and not searching { (search_x, 14, normal, quiet, "Search") -> window.write }
+            +was_mine = only_mine
+            (search_x - 224, 9, 200, "Everyone|Mine", only_mine) -> ui.choice -> only_mine
+            +again = old != words or was_mine != only_mine
+
+            // Where the columns start: the name takes what the others leave
+            +lefts:u64[7] = 0
+            +x = wide - slide_w
+            x -> lefts[6]
+            *i : 5 {
+                x - widths[5 - i] -> x
+                x -> lefts[5 - i]
+            }
+            +list_y = bar_h + head_h
+            +list_h = high - list_y - foot_h
+            +fit = list_h / row_h
+
+            *i : columns {
+                +left = lefts[i]
+                +w = lefts[i + 1] - left
+                ? (left, bar_h, w, head_h - 1, 4) -> ui.spot {
+                    ? sorted_by == i { not down -> down } ! {
+                        i -> sorted_by
+                        // Numbers are interesting from the top, names from the start
+                        i >= by_cpu -> down
+                    }
+                    true -> again
+                }
+            }
+            ? again {
+                0 -> top
+                (sorted_by, down, words, only_mine == 1) -> all.arrange
+            }
+            +many = all.count
+            +lowest = many > fit ? many - fit ! 0
+
+            // Mouse and keys for the list
+            ? e.what == turned { e.turn < 0 ? (top > 3 ? top - 3 ! 0) ! top + 3 -> top }
+            ? (lefts[6], list_y, slide_w, list_h, 1) -> ui.spot { }
+            ? ((lefts[6], list_y) -> ui.is_held) and e.y < 1000000 {
+                +at = e.y > list_y ? (e.y - list_y, list_h) -> min ! 0
+                (at * many / (list_h + 1)) -> top
+                top > fit / 2 ? top - fit / 2 ! 0 -> top
+            }
+            (top, lowest) -> min -> top
+
+            +here = many
+            ? chosen != 0 { (chosen, chosen_start) -> all.place ! many -> here }
+            +to = many
+            ? e.what == pressed and e.x < lefts[6] and e.y >= list_y and e.y < list_y + fit * row_h {
+                top + (e.y - list_y) / row_h -> to
+                ? to >= many { 0 -> chosen }
+            }
+            ? e.what == key and many > 0 {
+                +none = here == many
+                +code = e.key
+                ? code == down_key { none ? top ! ((here + 1, many - 1) -> min) -> to }
+                ! ? code == up_key { none ? top ! here > 0 ? here - 1 ! 0 -> to }
+                ! ? code == page_down_key { none ? top ! ((here + fit, many - 1) -> min) -> to }
+                ! ? code == page_up_key { none ? top ! here > fit ? here - fit ! 0 -> to }
+                ! ? searching { }
+                ! ? code == home_key { 0 -> to }
+                ! ? code == end_key { many - 1 -> to }
+                ! ? code == esc_key { 0 -> chosen }
+                ! ? code == delete_key and not none { ask_to_end -> wish }
+                ? to < many {
+                    ? to < top { to -> top }
+                    ? to >= top + fit { to + 1 - fit -> top }
+                }
+            }
+            ? to < many {
+                +p = all[to]
+                p.id -> chosen
+                p.start -> chosen_start
+                p.name -> chosen_name
+                p.id -> all.command -> chosen_command
+            }
+            0 -> chosen_state
+
+            // The head
+            (0, list_y - 1, wide, 1, edge) -> window.box
+            *i : columns {
+                +left = lefts[i]
+                +w = lefts[i + 1] - left
+                +hot = (left, bar_h) -> ui.is_hot
+                ? hot { (left, bar_h, w, head_h - 1, lit) -> window.box }
+                ? i == sorted_by { (left, list_y - 3, w, 2, canary) -> window.box }
+                +color:u32 = i == sorted_by or hot ? front ! quiet
+                ? i < by_cpu {
+                    (left + 16, bar_h + 25, small, color, column_names[i]) -> window.write
+                    ? i == by_name { (left + 16, bar_h + 5, normal, front, many == all.running ? "\(many) running" ! "\(many) of \(all.running)") -> window.write }
+                } ! {
+                    (left + w - 10, bar_h + 25, small, color, column_names[i]) -> window.right
+                    +total:note[40] = i == by_cpu ? (cpu_row -> computer.now) -> say.whole ! i == by_memory ? (memory_row -> computer.now) -> say.whole ! (((read_row -> computer.now) + (write_row -> computer.now)) -> say.speed)
+                    (left + w - 10, bar_h + 5, normal, front, total) -> window.right
+                }
+            }
+
+            // The rows
+            *i : (fit, many - top) -> min {
+                +p = all[top + i]
+                +y = list_y + i * row_h
+                +mine = p.id == chosen and p.start == chosen_start
+                +over = e.x < lefts[6] and e.y >= y and e.y < y + row_h
+                +under:u32 = mine ? edge ! over ? lit ! back
+                ? mine { p.state -> chosen_state }
+                ? under != back { (0, y, lefts[6], row_h, under) -> window.box }
+                ? mine { (0, y, 3, row_h, canary) -> window.box }
+                +stopped = p.state == 'T'
+                (16, y + 3, lefts[1] - (stopped ? 76 ! 24), normal, p.kernel or stopped ? quiet ! front, p.name) -> pen.write
+                ? stopped { (lefts[1] - 4, y + 5, small, quiet, "paused") -> window.right }
+                (lefts[1] + 16, y + 5, small, quiet, "\(p.id)") -> window.write
+                (lefts[2] + 16, y + 5, lefts[3] - lefts[2] - 20, small, quiet, p.user -> all.user_name) -> pen.write
+                *k : 3 {
+                    +left = lefts[3 + k]
+                    +w = lefts[4 + k] - left
+                    +much = k == 0 ? p.cpu ! k == 1 ? (p.memory, computer.memory) -> part_of ! p.disk / 20_000
+                    +warm = much -> warmth
+                    ? warm > 0 { (left + 1, y, w - 1, row_h - 1, (under, canary, warm) -> mixed) -> window.box }
+                    +value:note[40] = k == 0 ? p.cpu -> say.percent ! k == 1 ? (p.memory * 1024) -> say.bytes ! (p.disk -> say.speed)
+                    ? k == 1 and p.kernel or k == 2 and not p.readable { "–" -> value }
+                    (left + w - 10, y + 5, small, warm > 130 ? back ! much == 0 ? quiet ! front, value) -> window.right
+                }
+            }
+            ? many == 0 { (0, lefts[6], list_y + 40, normal, quiet, "Nothing here is called like that") -> window.middle }
+            ? many > fit {
+                +knob = (list_h * fit / many, 24) -> max
+                +held = ((lefts[6], list_y) -> ui.is_held) or ((lefts[6], list_y) -> ui.is_hot)
+                (lefts[6] + 3, list_y + (list_h - knob) * top / lowest, 6, knob, held ? quiet ! edge) -> window.box
+            }
+
+            +taken = (0, list_y, lefts[6], fit * row_h, chosen_state == 'T' ? "End task|Force to end|-|Continue|-|Copy PID|Copy command" ! "End task|Force to end|-|Pause|-|Copy PID|Copy command") -> ui.menu
+            ? chosen != 0 {
+                ? taken == 1 { ask_to_end -> wish }
+                ? taken == 2 { force_to_end -> wish }
+                ? taken == 4 { (chosen_state == 'T' ? go_on ! pause_it) -> wish }
+                ? taken == 6 { "\(chosen)" -> window.copy }
+                ? taken == 7 { chosen_command -> window.copy }
+            }
+
+            // The foot: who was clicked, and the button
+            +foot_y = high - foot_h
+            (0, foot_y, wide, foot_h, back) -> window.box
+            (0, foot_y, wide, 1, edge) -> window.box
+            ? chosen != 0 and not ((chosen, chosen_start) -> all.lives) {
+                "\(chosen_name) has ended" -> news
+                ms + 5000 -> news_until
+                0 -> chosen
+            }
+            ? chosen != 0 {
+                // Whoever was asked and is still there gets no second question
+                +again_asked = asked == chosen and asked_start == chosen_start
+                ? (wide - 156, foot_y + 10, 140, 36, again_asked ? "Force to end" ! "End task") -> ui.main_button { (again_asked ? force_to_end ! ask_to_end) -> wish }
+            } ! {
+                (wide - 156, foot_y + 10, 140, 36, edge) -> window.frame
+                (wide - 156, 140, foot_y + 18, normal, edge, "End task") -> window.middle
+            }
+            ? wish != 0 and chosen != 0 {
+                (wish == ask_to_end ? "Asked \(chosen_name) to end" ! wish == force_to_end ? "Forced \(chosen_name) to end" ! wish == pause_it ? "\(chosen_name) is paused" ! "\(chosen_name) goes on") -> news
+                +sent = true
+                (chosen, chosen_start, wish) -> all.signal ! why {
+                    "\(chosen_name): \(why)" -> news
+                    false -> sent
+                }
+                ? sent and wish == ask_to_end {
+                    chosen -> asked
+                    chosen_start -> asked_start
+                }
+                ms + 5000 -> news_until
+                // Soon enough to see what came of it
+                (due, ms + 250) -> min -> due
+            }
+            ? ms < news_until { (16, foot_y + 18, wide - 190, normal, canary, news) -> pen.write }
+            ! ? chosen != 0 {
+                (16, foot_y + 8, wide - 190, normal, front, chosen_name) -> pen.write
+                (16, foot_y + 31, wide - 190, small, quiet, chosen_command.length > 0 ? chosen_command ! "a part of Linux itself") -> pen.write
+            } ! { (16, foot_y + 18, normal, quiet, "Click on something to end it") -> window.write }
+        } ! {
+            // What can be looked at
+            +many = computer.has_gpu ? 5 ! 4
+            *i : many {
+                +y = bar_h + 16 + i * (tile_h + 6)
+                ? (16, y, tile_w, tile_h, 4) -> ui.spot { i -> tile }
+                ? i == tile or ((16, y) -> ui.is_hot) { (16, y, tile_w, tile_h, lit) -> window.box }
+                ? i == tile { (16, y, 3, tile_h, canary) -> window.box }
+                +row = rows_of[i]
+                +most = i == 0 or i == 1 or i == 4 ? 1000 ! (((row -> computer.highest, row + 1 -> computer.highest) -> max) -> round_above)
+                (29, y + 13, 58, tile_h - 27, row, most, canary, true) -> pen.picture
+                (28, y + 12, 60, tile_h - 24, edge) -> window.frame
+                (102, y + 13, normal, front, tile_names[i]) -> window.write
+                +value:note[40] = most == 1000 ? (row -> computer.now) -> say.whole ! (((row -> computer.now) + (row + 1 -> computer.now)) -> say.speed)
+                (102, y + 36, small, quiet, value) -> window.write
+            }
+
+            +x = 16 + tile_w + 28
+            +w = wide - x - 24
+            +y = bar_h + 76
+            +row = rows_of[tile]
+            +two = tile == 2 or tile == 3
+            +most = two ? ((row -> computer.highest, row + 1 -> computer.highest) -> max) -> round_above ! 1000
+            (x, bar_h + 14, big, front, tile_names[tile]) -> window.write
+            +called:note[64] = tile == 0 ? computer.processor ! tile == 2 ? computer.disk ! tile == 3 ? computer.network ! ""
+            (x + w, bar_h + 22, normal, quiet, (normal, w - 130, called) -> pen.short) -> window.right
+            (x, y - 20, small, two ? canary ! quiet, tile == 2 ? "Reading" ! tile == 3 ? "Receiving" ! "In use") -> window.write
+            ? two { (x + 80, y - 20, small, front, tile == 2 ? "Writing" ! "Sending") -> window.write }
+            (x + w, y - 20, small, quiet, two ? most -> say.speed ! "100%") -> window.right
+
+            // All cores get a box each, as yellow as they are busy, sixteen in a line
+            +lines = tile == 0 ? (computer.cores + 15) / 16 ! 0
+            +facts_y = high - 62 - (lines > 0 ? lines * 30 + 26 ! 0)
+            +h = facts_y - 42 - y
+            (x, y, w, h) -> pen.grid
+            (x + 1, y + 1, w - 3, h - 3, row, most, canary, true) -> pen.picture
+            ? two { (x + 1, y + 1, w - 3, h - 3, row + 1, most, front, false) -> pen.picture }
+            (x, y, w, h, edge) -> window.frame
+            (x, y + h + 5, small, quiet, "a minute ago") -> window.write
+            (x + w, y + h + 5, small, quiet, "now") -> window.right
+
+            +step = w / 6
+            ? tile == 0 {
+                (x, facts_y, "In use", (row -> computer.now) -> say.percent) -> pen.fact
+                +mhz = computer.speed
+                (x + step, facts_y, "Speed", mhz == 0 ? "–" ! "\((mhz -> f64) / 1000.0:.2) GHz") -> pen.fact
+                +heat = computer.heat
+                (x + step * 2, facts_y, "Temperature", heat == 0 ? "–" ! "\(heat) °C") -> pen.fact
+                (x + step * 3, facts_y, "Running", "\(all.running)") -> pen.fact
+                (x + step * 4, facts_y, "Threads", "\(all.threads)") -> pen.fact
+                (x + step * 5, facts_y, "Awake for", computer.awake -> say.time) -> pen.fact
+                +cores_y = facts_y + 54
+                (x, cores_y, small, quiet, "Cores") -> window.write
+                +in_line = (computer.cores, 16) -> min
+                *i : computer.cores {
+                    +left = x + w * (i % 16) / in_line
+                    +right = x + w * (i % 16 + 1) / in_line
+                    +core_y = cores_y + 20 + i / 16 * 30
+                    +warm = (i -> computer.core) -> warmth
+                    (left, core_y, right - left - 2, 28, (lit, canary, warm) -> mixed) -> window.box
+                    (left, right - left - 2, core_y + 6, small, warm > 130 ? back ! front, (i -> computer.core) -> say.whole) -> window.middle
+                }
+            } ! ? tile == 1 {
+                (x, facts_y, "In use", ((computer.memory - computer.available) * 1024) -> say.bytes) -> pen.fact
+                (x + step, facts_y, "Available", (computer.available * 1024) -> say.bytes) -> pen.fact
+                (x + step * 2, facts_y, "All of it", (computer.memory * 1024) -> say.bytes) -> pen.fact
+                (x + step * 3, facts_y, "Cached", (computer.cached * 1024) -> say.bytes) -> pen.fact
+                (x + step * 4, facts_y, "Swapped", (computer.swapped * 1024) -> say.bytes) -> pen.fact
+                (x + step * 5, facts_y, "All swap", (computer.swap * 1024) -> say.bytes) -> pen.fact
+            } ! ? tile == 2 {
+                (x, facts_y, "Reading", (read_row -> computer.now) -> say.speed) -> pen.fact
+                (x + step, facts_y, "Writing", (write_row -> computer.now) -> say.speed) -> pen.fact
+                (x + step * 2, facts_y, "At work", computer.active -> say.whole) -> pen.fact
+                (x + step * 3, facts_y, "Free", (home -> peek.free) -> say.bytes) -> pen.fact
+                (x + step * 4, facts_y, "Size", peek.size -> say.bytes) -> pen.fact
+            } ! ? tile == 3 {
+                (x, facts_y, "Receiving", (down_row -> computer.now) -> say.speed) -> pen.fact
+                (x + step, facts_y, "Sending", (up_row -> computer.now) -> say.speed) -> pen.fact
+                (x + step * 2, facts_y, "Received", computer.received -> say.bytes) -> pen.fact
+                (x + step * 3, facts_y, "Sent", computer.sent -> say.bytes) -> pen.fact
+            } ! {
+                (x, facts_y, "In use", (row -> computer.now) -> say.whole) -> pen.fact
+                ? computer.gpu_memory > 0 {
+                    (x + step, facts_y, "Its memory", computer.gpu_used -> say.bytes) -> pen.fact
+                    (x + step * 2, facts_y, "All of it", computer.gpu_memory -> say.bytes) -> pen.fact
+                }
+            }
+        }
+    }
+}

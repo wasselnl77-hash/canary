@@ -1,0 +1,159 @@
+// How Canary looks: the colors, how numbers are said, and the pictures of the last minute
+<- computer { Computer, minute }
+<- letters { small, normal, big }
+<- num { min, root }
+<- window { Window }
+
+most_w = 2560
+most_h = 1600
+
+back = 0x161512
+lit = 0x211F1A
+edge = 0x35322A
+front = 0xEFEBDF
+quiet = 0x918B7B
+canary = 0xFFD02E
+// The part of a picture below its line
+shade = 0x3D3414
+
+bar_h = 52
+head_h = 50
+row_h = 26
+foot_h = 56
+slide_w = 12
+
+mixed <- (a:u32, b:u32, much:u64) -> c:u32 {
+    +sum = 0
+    *i : 3 {
+        +x = (a >> i * 8 & 0xFF) * (255 - much) + (b >> i * 8 & 0xFF) * much
+        sum | x / 255 << i * 8 -> sum
+    }
+    sum -> u32 -> c
+}
+// How yellow a box gets, 255 is all of it. Small numbers should already be seen, so this is a root.
+warmth <- x:u64 -> much:u64 { (255, (x * 65) -> root) -> min -> much }
+
+// The next round number above it: 1, 2 or 5 and zeros
+round_above <- x:u64 -> r:u64 {
+    +step = 100_000
+    * {
+        ? step >= x { leave }
+        ? step * 2 >= x {
+            step * 2 -> step
+            leave
+        }
+        ? step * 5 >= x {
+            step * 5 -> step
+            leave
+        }
+        step * 10 -> step
+    }
+    step -> r
+}
+
+// Numbers the way people say them. Every answer stays until the next one.
+#Say {
+    +line:note[40] = ""
+    bytes <- n:u64 -> t:text {
+        +x = n -> f64
+        ? n < 1000 { "\(n) B" -> line }
+        ! ? n < 1_000_000 { "\(x / 1000.0:.0) KB" -> line }
+        ! ? n < 100_000_000 { "\(x / 1000000.0:.1) MB" -> line }
+        ! ? n < 1_000_000_000 { "\(x / 1000000.0:.0) MB" -> line }
+        ! { "\(x / 1000000000.0:.1) GB" -> line }
+        line -> t
+    }
+    speed <- n:u64 -> t:text {
+        +much:note[30] = n -> bytes
+        "\(much)/s" -> line
+        line -> t
+    }
+    // From tenths
+    percent <- n:u64 -> t:text {
+        "\(n / 10).\(n % 10)%" -> line
+        line -> t
+    }
+    whole <- n:u64 -> t:text {
+        "\((n + 5) / 10)%" -> line
+        line -> t
+    }
+    time <- seconds:u64 -> t:text {
+        +hours = seconds / 3600
+        ? hours >= 24 { "\(hours / 24) d \(hours % 24) h" -> line } ! { "\(hours):\(seconds / 60 % 60:02):\(seconds % 60:02)" -> line }
+        line -> t
+    }
+}
+
+#Pen(window:Window[most_w, most_h], computer) {
+    +shown:note[300] = ""
+    // As much of it as fits
+    short <- (size:u64, w:u64, text) -> t:text {
+        +n = text.length < 280 ? text.length ! 280
+        * n > 0 and n < text.length and text[n] & 0xC0 == 0x80 { n - 1 -> n }
+        ? n == text.length and ((size, text) -> window.width) <= w {
+            text -> shown
+            shown -> t
+            done
+        }
+        * n > 0 {
+            n - 1 -> n
+            * n > 0 and text[n] & 0xC0 == 0x80 { n - 1 -> n }
+            ? ((size, text[0..n]) -> window.width) + 12 <= w { leave }
+        }
+        "\(text[0..n])…" -> shown
+        shown -> t
+    }
+    write <- (x:u64, y:u64, w:u64, size:u64, color:u32, text) { (x, y, size, color, (size, w, text) -> short) -> window.write }
+
+    // The last minute as a line, the newest second at the right. `top` is how much the upper edge means.
+    picture <- (x:u64, y:u64, w:u64, h:u64, row:u64, top:u64, color:u32, filled:bool) {
+        +seen = computer.seen
+        ? seen < 2 { done }
+        +steps = minute - 1
+        *i : seen - 1 {
+            // From the newest to the oldest
+            +a = (top, (row, i + 1) -> computer.was) -> min
+            +b = (top, (row, i) -> computer.was) -> min
+            +left = x + w * (steps - i - 1) / steps
+            +right = x + w * (steps - i) / steps
+            +ya = y + h - a * h / top
+            +yb = y + h - b * h / top
+            ? filled {
+                *k : right - left {
+                    +up = (ya * (right - left - k) + yb * k) / (right - left)
+                    (left + k, up, 1, y + h - up, shade) -> window.box
+                }
+            }
+            (left -> f64, ya -> f64, right -> f64, yb -> f64, 1.5, color) -> window.line
+        }
+    }
+    grid <- (x:u64, y:u64, w:u64, h:u64) {
+        *i : 1..4 { (x, y + h * i / 4, w, 1, lit) -> window.box }
+        *i : 1..6 { (x + w * i / 6, y, 1, h, lit) -> window.box }
+    }
+    fact <- (x:u64, y:u64, name:text, value:text) {
+        (x, y, small, quiet, name) -> window.write
+        (x, y + 18, normal, front, value) -> window.write
+    }
+}
+
+test "colors" {
+    must ((0x000000, 0xFFFFFF, 0) -> mixed) == 0 and ((0x000000, 0xFFFFFF, 255) -> mixed) == 0xFFFFFF
+    must ((0x204060, 0x204060, 100) -> mixed) == 0x204060
+    must (0 -> warmth) == 0 and (1000 -> warmth) == 254 and (5000 -> warmth) == 255
+}
+
+test "round numbers" {
+    must (0 -> round_above) == 100_000 and (100_001 -> round_above) == 200_000
+    must (300_000 -> round_above) == 500_000 and (7_000_000 -> round_above) == 10_000_000
+}
+
+test "how numbers are said" {
+    +say = Say()
+    must (999 -> say.bytes) == "999 B"
+    must (12_345 -> say.bytes) == "12 KB"
+    must (1_500_000 -> say.speed) == "1.5 MB/s"
+    must (7_500_000_000 -> say.bytes) == "7.5 GB"
+    must (125 -> say.percent) == "12.5%" and (125 -> say.whole) == "13%"
+    must (3661 -> say.time) == "1:01:01" and (90000 -> say.time) == "1 d 1 h"
+}
